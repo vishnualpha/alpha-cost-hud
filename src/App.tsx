@@ -17,7 +17,9 @@ import { useLocalAgents } from "./useLocalAgents";
 import { Hud } from "./components/Hud";
 import { ConfigScreen } from "./components/ConfigScreen";
 import { ProvidersScreen } from "./components/ProvidersScreen";
-import { MOCK_POLL, MOCK_PROVIDERS, MOCK_LOCAL } from "./mockData";
+import { TraceScreen } from "./components/TraceScreen";
+import { loadTraceAnalysis, saveTraceAnalysis, type TraceAnalysis } from "./trace";
+import { MOCK_POLL, MOCK_PROVIDERS, MOCK_LOCAL, MOCK_TRACE } from "./mockData";
 
 export function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -25,6 +27,8 @@ export function App() {
   const [config, setConfig] = useState<GatewayConfig | null>(null);
   const [showConfig, setShowConfig] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
+  const [showTrace, setShowTrace] = useState(false);
+  const [trace, setTrace] = useState<TraceAnalysis | null>(null);
 
   // Load persisted settings + keychain key on boot.
   useEffect(() => {
@@ -33,6 +37,8 @@ export function App() {
       const k = await getApiKey();
       setSettings(s);
       setApiKey(k);
+      // Restore the last trace analysis so its slide survives a restart.
+      setTrace(await loadTraceAnalysis().catch(() => null));
       const cfg = toGatewayConfig(s, k);
       setConfig(cfg);
       // Always land on the HUD. It works with zero setup (reads local Claude
@@ -65,6 +71,13 @@ export function App() {
   const poll = demo ? { ...MOCK_POLL, lastUpdated: Date.now() } : realPoll;
   const providers = demo ? MOCK_PROVIDERS : realProviders.results;
   const local = demo ? MOCK_LOCAL : realLocal.data;
+  // Demo shows a sample trace only when the user hasn't analyzed a real one.
+  const shownTrace = demo ? trace ?? MOCK_TRACE : trace;
+
+  const handleTrace = useCallback(async (a: TraceAnalysis | null) => {
+    setTrace(a);
+    await saveTraceAnalysis(a).catch(() => {});
+  }, []);
 
   const handleSave = useCallback(
     async (next: Settings, nextKey: string) => {
@@ -134,6 +147,10 @@ export function App() {
         onToggleDemo={toggleDemo}
         onSetPlan={setPlan}
         onSetBudget={setBudget}
+        onOpenTrace={() => {
+          setShowConfig(false);
+          setShowTrace(true);
+        }}
         onDisconnect={disconnect}
         onCancel={() => setShowConfig(false)}
       />
@@ -151,11 +168,22 @@ export function App() {
     );
   }
 
+  if (showTrace) {
+    return (
+      <TraceScreen
+        analysis={trace}
+        onAnalyzed={handleTrace}
+        onClose={() => setShowTrace(false)}
+      />
+    );
+  }
+
   return (
     <Hud
       poll={poll}
       providers={providers}
       local={local}
+      trace={shownTrace}
       planMode={settings.planMode}
       clickThrough={settings.clickThrough}
       demo={demo}
@@ -163,6 +191,7 @@ export function App() {
       dailyBudget={settings.dailyBudget}
       onOpenConfig={() => setShowConfig(true)}
       onOpenProviders={() => setShowProviders(true)}
+      onOpenTrace={() => setShowTrace(true)}
       onHide={() => getCurrentWindow().hide()}
     />
   );

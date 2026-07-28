@@ -1,5 +1,6 @@
 mod keychain;
 mod local_agents;
+mod trace;
 
 use tauri::{
     menu::{Menu, MenuItem},
@@ -111,6 +112,9 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_http::init())
+        // Native file picker for "analyze a trace". The trace is read from disk
+        // in-process — nothing is uploaded.
+        .plugin(tauri_plugin_dialog::init())
         // Persists + restores window size and position across launches. Save on
         // every move/resize (not just on exit) so a killed process still keeps
         // the latest geometry. SKIP_TASKBAR/VISIBLE are excluded so a hidden HUD
@@ -149,6 +153,7 @@ pub fn run() {
             keychain::get_provider_key,
             keychain::clear_provider_key,
             local_agents::read_local_agents,
+            trace::analyze_trace,
         ])
         .setup(|app| {
             let window = app

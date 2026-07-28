@@ -29,6 +29,30 @@ export interface Reliability {
   skill_worthy_total: number;
 }
 
+/**
+ * One task and what it cost. In a coding IDE a task is one SESSION — see the
+ * Rust `TaskCost` doc comment for exactly how retries and completion are read
+ * out of the transcript. Summary:
+ *  - `retries` counts *correction* re-prompts only ("that's broken", "fix…"),
+ *    not every follow-up — otherwise every long session is 100% rework.
+ *  - `retry_cost` is what the agent spent working on those corrections.
+ *  - `completed` means the agent had the last word and you weren't still
+ *    correcting it.
+ */
+export interface TaskCost {
+  id: string;
+  title: string;
+  agent: string;
+  day: string; // YYYY-MM-DD
+  cost: number;
+  tokens: number;
+  turns: number;
+  retries: number;
+  retry_cost: number;
+  retry_tokens: number;
+  completed: boolean;
+}
+
 export interface AgentUsage {
   agent: string; // "claude-code" | "codex"
   available: boolean;
@@ -40,6 +64,7 @@ export interface AgentUsage {
   by_model: ModelUsage[];
   by_day: DayUsage[];
   reliability: Reliability | null;
+  tasks: TaskCost[];
   note: string | null;
 }
 
@@ -111,6 +136,90 @@ export function agentWindow(agent: AgentUsage, range: TimeRange): { cost: number
   return {
     cost: tail.reduce((s, d) => s + d.cost, 0),
     tokens: tail.reduce((s, d) => s + d.tokens, 0),
+  };
+}
+
+// ---- Cost per task ----
+
+/** Local calendar date as YYYY-MM-DD — matches the day buckets Rust writes. */
+export function todayLocalISO(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** Oldest day included in a range, inclusive. */
+function rangeStart(range: TimeRange, todayISO: string): string {
+  const d = new Date(`${todayISO}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - (RANGE_DAYS[range] - 1));
+  return d.toISOString().slice(0, 10);
+}
+
+export interface TaskStats {
+  tasks: number;
+  totalCost: number;
+  /** Mean spend per task. */
+  costPerTask: number;
+  medianCost: number;
+  completed: number;
+  /**
+   * Total spend / tasks that landed. Higher than cost-per-task because the
+   * tasks that never landed still cost money — that gap IS the waste.
+   */
+  costPerOutcome: number;
+  retries: number;
+  retriedTasks: number;
+  retryCost: number;
+  /** retryCost / totalCost, 0..1 */
+  retryShare: number;
+  /** Mean cost of a task you never had to correct. */
+  cleanCost: number;
+  /** Mean cost of a task you did have to correct. */
+  correctedCost: number;
+  /** The 5 priciest tasks in the window. */
+  top: TaskCost[];
+}
+
+/** Every local agent's tasks inside the selected window, most recent last. */
+export function tasksInRange(
+  agents: AgentUsage[],
+  range: TimeRange,
+  todayISO = todayLocalISO(),
+): TaskCost[] {
+  const from = rangeStart(range, todayISO);
+  return agents
+    .flatMap((a) => a.tasks ?? [])
+    .filter((t) => t.day >= from && t.day <= todayISO)
+    .sort((a, b) => a.day.localeCompare(b.day));
+}
+
+/** Roll a task list up into the headline numbers. Null when there's nothing. */
+export function taskStats(tasks: TaskCost[]): TaskStats | null {
+  if (tasks.length === 0) return null;
+  const n = tasks.length;
+  const totalCost = tasks.reduce((s, t) => s + t.cost, 0);
+  const retryCost = tasks.reduce((s, t) => s + t.retry_cost, 0);
+  const completed = tasks.filter((t) => t.completed).length;
+  const corrected = tasks.filter((t) => t.retries > 0);
+  const clean = tasks.filter((t) => t.retries === 0);
+  const sorted = tasks.map((t) => t.cost).sort((a, b) => a - b);
+  const mid = Math.floor(n / 2);
+  const mean = (xs: TaskCost[]) =>
+    xs.length ? xs.reduce((s, t) => s + t.cost, 0) / xs.length : 0;
+
+  return {
+    tasks: n,
+    totalCost,
+    costPerTask: totalCost / n,
+    medianCost: n % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2,
+    completed,
+    costPerOutcome: completed > 0 ? totalCost / completed : 0,
+    retries: tasks.reduce((s, t) => s + t.retries, 0),
+    retriedTasks: corrected.length,
+    retryCost,
+    retryShare: totalCost > 0 ? retryCost / totalCost : 0,
+    cleanCost: mean(clean),
+    correctedCost: mean(corrected),
+    top: [...tasks].sort((a, b) => b.cost - a.cost).slice(0, 5),
   };
 }
 

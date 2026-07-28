@@ -34,6 +34,7 @@
         { "url": "https://openrouter.ai/*" }
       ]
     },
+    "dialog:allow-open",
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister",
     "window-state:default"

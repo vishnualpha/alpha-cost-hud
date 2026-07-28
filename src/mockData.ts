@@ -4,7 +4,55 @@
 import type { Fleet, CostBreakdownRow, FleetSavings } from "./gateway";
 import type { PollState } from "./usePolling";
 import type { ProviderResult } from "./providers/types";
-import type { LocalAgents } from "./localAgents";
+import type { LocalAgents, TaskCost } from "./localAgents";
+import { todayLocalISO } from "./localAgents";
+import type { TraceAnalysis } from "./trace";
+
+// Sample tasks are dated RELATIVE to today so the Today/Week/Month toggle keeps
+// working in demo mode — a hardcoded date would fall out of every window.
+function daysAgo(n: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
+  return todayLocalISO(d);
+}
+
+function mockTask(
+  agent: string,
+  ago: number,
+  title: string,
+  cost: number,
+  retries: number,
+  retryCost: number,
+  completed: boolean,
+): TaskCost {
+  return {
+    id: `${agent}-${ago}-${Math.round(cost * 100)}`,
+    title,
+    agent,
+    day: daysAgo(ago),
+    cost,
+    tokens: Math.round(cost * 900_000),
+    turns: 8 + retries * 4,
+    retries,
+    retry_cost: retryCost,
+    retry_tokens: Math.round(retryCost * 900_000),
+    completed,
+  };
+}
+
+const MOCK_CC_TASKS: TaskCost[] = [
+  mockTask("claude-code", 0, "Sample: wire the billing webhook end to end", 12.4, 3, 4.9, true),
+  mockTask("claude-code", 0, "Sample: fix flaky checkout integration test", 7.28, 6, 5.1, false),
+  mockTask("claude-code", 1, "Sample: migrate the settings store to v2", 21.6, 1, 2.2, true),
+  mockTask("claude-code", 2, "Sample: add dark mode to the dashboard", 5.15, 0, 0, true),
+  mockTask("claude-code", 4, "Sample: refactor the ingest pipeline", 33.9, 4, 11.7, true),
+  mockTask("claude-code", 9, "Sample: build the weekly cost report job", 18.2, 2, 3.4, true),
+];
+
+const MOCK_CX_TASKS: TaskCost[] = [
+  mockTask("codex", 0, "Sample: generate OpenAPI client bindings", 2.05, 0, 0, true),
+  mockTask("codex", 3, "Sample: debug the flaky deploy script", 4.4, 5, 2.8, false),
+];
 
 export const MOCK_FLEET: Fleet = {
   window: "24h",
@@ -99,6 +147,7 @@ export const MOCK_LOCAL: LocalAgents = {
         ],
         skill_worthy_total: 6,
       },
+      tasks: MOCK_CC_TASKS,
       note: null,
     },
     {
@@ -112,6 +161,7 @@ export const MOCK_LOCAL: LocalAgents = {
       by_model: [{ model: "gpt-5-codex", tokens: 88_000_000, cost: 412.0, calls: 1240 }],
       by_day: [],
       reliability: null,
+      tasks: MOCK_CX_TASKS,
       note: null,
     },
   ],
@@ -124,4 +174,36 @@ export const MOCK_POLL: PollState = {
   error: null,
   loading: false,
   lastUpdated: 0, // stamped at render time so "updated" reads fresh
+};
+
+// A sample uploaded trace: a support-triage workflow whose retries are eating a
+// fifth of the bill. Shown in demo mode when no real trace has been analyzed.
+export const MOCK_TRACE: TraceAnalysis = {
+  file: "sample-workflow-trace.jsonl",
+  shape: "jsonl",
+  records: 18420,
+  steps: 12960,
+  total_cost: 486.21,
+  total_tokens: 214_800_000,
+  task_count: 1284,
+  cost_per_task: 0.3786,
+  median_task_cost: 0.2411,
+  completed: 1071,
+  cost_per_outcome: 0.4540,
+  retries: 902,
+  retried_tasks: 388,
+  retry_cost: 97.4,
+  retry_share: 0.2003,
+  by_model: [
+    { model: "claude-sonnet-4-6", tokens: 168_000_000, cost: 402.1, calls: 8940 },
+    { model: "gpt-4o-mini", tokens: 39_000_000, cost: 61.5, calls: 3210 },
+    { model: "claude-haiku-4-5", tokens: 7_800_000, cost: 22.61, calls: 810 },
+  ],
+  tasks: [
+    { id: "trace-9f2c41", name: "escalate", steps: 41, tokens: 3_100_000, cost: 7.02, retries: 9, retry_cost: 4.4, errors: 6, completed: false },
+    { id: "trace-6ab307", name: "triage", steps: 28, tokens: 2_050_000, cost: 4.61, retries: 4, retry_cost: 1.9, errors: 3, completed: true },
+    { id: "trace-1d8e55", name: "summarize", steps: 22, tokens: 1_480_000, cost: 3.34, retries: 2, retry_cost: 0.7, errors: 1, completed: true },
+  ],
+  cost_source: "computed",
+  warnings: [],
 };

@@ -64,7 +64,7 @@ fn price_table() -> &'static PriceTable {
 
 // Per-1M-token USD pricing (input, output, cache-write, cache-read), matched by
 // the first rule whose prefix the model ID starts with; else the default.
-fn pricing(model: &str) -> (f64, f64, f64, f64) {
+pub(crate) fn pricing(model: &str) -> (f64, f64, f64, f64) {
     let m = model.trim_end_matches("[1m]");
     let table = price_table();
     for r in &table.rules {
@@ -76,7 +76,15 @@ fn pricing(model: &str) -> (f64, f64, f64, f64) {
     (d.input, d.output, d.cache_write, d.cache_read)
 }
 
-#[derive(Serialize, Default, Clone)]
+// Does this model ID match a real pricing rule (vs. falling through to the
+// default rate)? Uploaded traces can name models we've never priced, and a
+// silent fallback would understate or overstate the bill — callers surface it.
+pub(crate) fn is_priced(model: &str) -> bool {
+    let m = model.trim_end_matches("[1m]");
+    price_table().rules.iter().any(|r| m.starts_with(&r.prefix))
+}
+
+#[derive(Serialize, Default, Clone, Debug)]
 pub struct ModelUsage {
     pub model: String,
     pub tokens: u64,
@@ -84,7 +92,46 @@ pub struct ModelUsage {
     pub calls: u64,
 }
 
-#[derive(Serialize, Default, Clone)]
+/// One TASK, and what it actually cost.
+///
+/// For a coding IDE a "task" is one **session** (one transcript file) — that's
+/// the unit of work you asked for and either got or didn't. Everything here is
+/// derived from the transcript, in file order:
+///
+/// - `cost`     — every priced model call in the session.
+/// - `retries`  — user re-prompts that are CORRECTIONS ("that's broken", "fix
+///                the…", "still failing"). Not every re-prompt is a retry:
+///                "now do the next thing" is new work, and counting it as
+///                rework would make the metric meaningless, since a long coding
+///                session is mostly re-prompts by construction.
+/// - `retry_cost` — what the agent spent on those correction turns: from a
+///                correction prompt until the next non-correction prompt. That
+///                is the price of not getting it right the first time.
+/// - `completed` — the session ended on the agent, and the last thing you said
+///                to it was not a correction. i.e. you got an answer and
+///                stopped, rather than walking away mid-fix. Used for
+///                cost-per-*outcome*: total spend / tasks that landed — the
+///                failed ones included, because you paid for those too.
+#[derive(Serialize, Default, Clone, Debug)]
+pub struct TaskCost {
+    pub id: String,    // session id (transcript file stem)
+    pub title: String, // ai-title, else the opening prompt, else the id
+    pub agent: String, // "claude-code" | "codex"
+    pub day: String,   // YYYY-MM-DD the session started
+    pub cost: f64,
+    pub tokens: u64,
+    pub turns: u64,
+    pub retries: u64,
+    pub retry_cost: f64,
+    pub retry_tokens: u64,
+    pub completed: bool,
+}
+
+// Task list payload guard: sessions are sent over IPC every refresh, so keep the
+// most recent N rather than a user's entire history.
+const MAX_TASKS: usize = 1000;
+
+#[derive(Serialize, Default, Clone, Debug)]
 pub struct DayUsage {
     pub day: String, // YYYY-MM-DD
     pub tokens: u64,
@@ -95,7 +142,7 @@ pub struct DayUsage {
 // user re-prompt after the agent started (a back-and-forth); a "correction" is
 // a re-prompt containing a fix/broken/doesn't-work cue. A conversation
 // "stabilized" if it ended on the assistant with <=2 retries.
-#[derive(Serialize, Default, Clone)]
+#[derive(Serialize, Default, Clone, Debug)]
 pub struct Reliability {
     pub conversations: u64,
     pub avg_retry_depth: f64,
@@ -186,6 +233,10 @@ pub struct AgentUsage {
     pub by_model: Vec<ModelUsage>,
     pub by_day: Vec<DayUsage>, // sorted ascending, recent tail
     pub reliability: Option<Reliability>,
+    // Per-task (= per-session) cost, recent window, ascending by day. The UI
+    // windows this by the selected range and derives cost/task, cost/outcome
+    // and retry share from it.
+    pub tasks: Vec<TaskCost>,
     pub note: Option<String>,
 }
 
@@ -271,7 +322,19 @@ fn jsonl_files(root: &PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn parse_claude(today: &str) -> AgentUsage {
+// Session-level accumulators for the reliability score, filled by the same
+// single pass that computes cost so we never read the (large) transcript tree
+// twice. See `finish_reliability` for the scoring itself.
+#[derive(Default)]
+struct RelAcc {
+    retry_depths: Vec<u64>,
+    stabilized: u64,
+    correction_freq: HashMap<String, u64>,
+    error_freq: HashMap<String, u64>,
+    skill_titles: HashMap<String, (String, u64)>,
+}
+
+fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
     let mut agent = AgentUsage {
         agent: "claude-code".into(),
         ..Default::default()
@@ -291,11 +354,39 @@ fn parse_claude(today: &str) -> AgentUsage {
     let mut models: HashMap<String, ModelUsage> = HashMap::new();
     let mut days: HashMap<String, DayUsage> = HashMap::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tasks: Vec<TaskCost> = Vec::new();
+    let mut rel = RelAcc::default();
 
-    for f in files {
-        let Ok(file) = fs::File::open(&f) else {
+    // ONE pass per transcript. Each file is a session = a task, so cost and
+    // rework are accumulated together in file order: the moment the user
+    // re-prompts after the agent has replied, every subsequent dollar is
+    // rework spend.
+    for f in &files {
+        let Ok(file) = fs::File::open(f) else {
             continue;
         };
+
+        // --- reliability / role state ---
+        let mut roles: Vec<char> = Vec::new(); // 'u' | 'a'
+        let mut first_assistant: Option<usize> = None;
+        let mut convo_corrections: std::collections::HashSet<String> = Default::default();
+        let mut convo_errors: std::collections::HashSet<String> = Default::default();
+        let mut session_title: Option<String> = None;
+        let mut session_used_skill = false;
+        let mut first_user_text: Option<String> = None;
+
+        // --- per-task cost state ---
+        let mut s_cost = 0.0f64;
+        let mut s_tokens = 0u64;
+        let mut r_cost = 0.0f64;
+        let mut r_tokens = 0u64;
+        let mut retries = 0u64;
+        // True only while the agent is working on a CORRECTION. Flips off at the
+        // next non-correction prompt (that's new work, not rework).
+        let mut in_rework = false;
+        let mut last_user_was_correction = false;
+        let mut s_day = String::new();
+
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if line.is_empty() {
                 continue;
@@ -303,63 +394,168 @@ fn parse_claude(today: &str) -> AgentUsage {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
                 continue;
             };
-            let msg = v.get("message").unwrap_or(&v);
-            let usage = msg.get("usage");
-            let model = msg.get("model").and_then(|m| m.as_str());
-            let (Some(usage), Some(model)) = (usage, model) else {
-                continue;
-            };
 
-            // Dedupe by message id (transcripts can repeat lines).
-            if let Some(id) = msg.get("id").and_then(|i| i.as_str()) {
-                if !seen.insert(id.to_string()) {
-                    continue;
+            if let Some(t) = ai_title(&v) {
+                session_title = Some(t); // last title wins (final summary)
+            }
+            if uses_skill(&v) {
+                session_used_skill = true;
+            }
+            // Real tool failures (from either role's tool_result blocks).
+            for e in tool_errors(&v) {
+                convo_errors.insert(e);
+            }
+
+            // ---- cost ----
+            let msg = v.get("message").unwrap_or(&v);
+            if let (Some(usage), Some(model)) = (
+                msg.get("usage"),
+                msg.get("model").and_then(|m| m.as_str()),
+            ) {
+                // Dedupe by message id (transcripts can repeat lines).
+                let fresh = match msg.get("id").and_then(|i| i.as_str()) {
+                    Some(id) => seen.insert(id.to_string()),
+                    None => true,
+                };
+                if fresh {
+                    let g = |k: &str| usage.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
+                    let inp = g("input_tokens");
+                    let out = g("output_tokens");
+                    let cw = g("cache_creation_input_tokens");
+                    let cr = g("cache_read_input_tokens");
+                    let tok = inp + out + cw + cr;
+
+                    let (pin, pout, pcw, pcr) = pricing(model);
+                    let cost = inp as f64 / 1e6 * pin
+                        + out as f64 / 1e6 * pout
+                        + cw as f64 / 1e6 * pcw
+                        + cr as f64 / 1e6 * pcr;
+
+                    let day = v
+                        .get("timestamp")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.chars().take(10).collect::<String>())
+                        .unwrap_or_default();
+
+                    let m = models.entry(model.to_string()).or_insert_with(|| ModelUsage {
+                        model: model.to_string(),
+                        ..Default::default()
+                    });
+                    m.tokens += tok;
+                    m.cost += cost;
+                    m.calls += 1;
+
+                    if !day.is_empty() {
+                        let d = days.entry(day.clone()).or_insert_with(|| DayUsage {
+                            day: day.clone(),
+                            ..Default::default()
+                        });
+                        d.tokens += tok;
+                        d.cost += cost;
+                    }
+
+                    agent.total_tokens += tok;
+                    agent.total_cost += cost;
+                    agent.total_calls += 1;
+                    if day == today {
+                        agent.today_tokens += tok;
+                        agent.today_cost += cost;
+                    }
+
+                    s_cost += cost;
+                    s_tokens += tok;
+                    if in_rework {
+                        r_cost += cost;
+                        r_tokens += tok;
+                    }
                 }
             }
 
-            let g = |k: &str| usage.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
-            let inp = g("input_tokens");
-            let out = g("output_tokens");
-            let cw = g("cache_creation_input_tokens");
-            let cr = g("cache_read_input_tokens");
-            let tok = inp + out + cw + cr;
+            if s_day.is_empty() {
+                if let Some(ts) = v.get("timestamp").and_then(|t| t.as_str()) {
+                    s_day = ts.chars().take(10).collect();
+                }
+            }
 
-            let (pin, pout, pcw, pcr) = pricing(model);
-            let cost = inp as f64 / 1e6 * pin
-                + out as f64 / 1e6 * pout
-                + cw as f64 / 1e6 * pcw
-                + cr as f64 / 1e6 * pcr;
+            // ---- roles / retries ----
+            if is_assistant(&v) {
+                if first_assistant.is_none() {
+                    first_assistant = Some(roles.len());
+                }
+                roles.push('a');
+            } else if let Some(text) = user_text(&v) {
+                // A user turn AFTER the agent started is a re-prompt. It only
+                // counts as a RETRY if it's a correction — otherwise it's the
+                // next piece of work, and the spend that follows isn't rework.
+                if first_assistant.is_some() {
+                    for c in extract_corrections(&text) {
+                        convo_corrections.insert(c);
+                    }
+                    let correction = contains_correction_cue(&text);
+                    if correction {
+                        retries += 1;
+                    }
+                    in_rework = correction;
+                    last_user_was_correction = correction;
+                } else if first_user_text.is_none() {
+                    first_user_text = Some(text.clone());
+                }
+                roles.push('u');
+            }
+        }
 
-            let day = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .map(|s| s.chars().take(10).collect::<String>())
-                .unwrap_or_default();
+        for e in convo_errors {
+            *rel.error_freq.entry(e).or_insert(0) += 1;
+        }
 
-            let m = models.entry(model.to_string()).or_insert_with(|| ModelUsage {
-                model: model.to_string(),
-                ..Default::default()
+        let Some(fa) = first_assistant else { continue };
+        let retry_depth = roles[fa + 1..].iter().filter(|&&r| r == 'u').count() as u64;
+        // Reliability's "stabilized" (unchanged): converged in <= 2 re-prompts.
+        if roles.last() == Some(&'a') && retry_depth <= 2 {
+            rel.stabilized += 1;
+        }
+        // A task LANDED if the agent had the last word and you weren't still
+        // correcting it. Long sessions have many re-prompts and still land.
+        let completed = roles.last() == Some(&'a') && !last_user_was_correction;
+        rel.retry_depths.push(retry_depth);
+        for c in convo_corrections {
+            *rel.correction_freq.entry(c).or_insert(0) += 1;
+        }
+
+        // Skill-worthy = a substantial task (real title, several turns) done WITHOUT
+        // using any skill. That's the "you should make a skill for this" signal.
+        let turns = roles.len() as u64;
+        if !session_used_skill && turns >= 4 {
+            if let Some(title) = session_title.clone() {
+                if is_task_title(&title) {
+                    let key = title_key(&title);
+                    let e = rel.skill_titles.entry(key).or_insert((title, 0));
+                    e.1 += 1;
+                }
+            }
+        }
+
+        // Record the task. Only priced sessions inside the reporting window —
+        // a $0 session (no model calls) is not a task anyone paid for.
+        if s_cost > 0.0 && s_day.as_str() >= cutoff {
+            let id = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_string();
+            tasks.push(TaskCost {
+                title: task_title(session_title, first_user_text, &id),
+                id,
+                agent: "claude-code".into(),
+                day: s_day,
+                cost: s_cost,
+                tokens: s_tokens,
+                turns,
+                retries,
+                retry_cost: nonneg(r_cost),
+                retry_tokens: r_tokens,
+                completed,
             });
-            m.tokens += tok;
-            m.cost += cost;
-            m.calls += 1;
-
-            if !day.is_empty() {
-                let d = days.entry(day.clone()).or_insert_with(|| DayUsage {
-                    day: day.clone(),
-                    ..Default::default()
-                });
-                d.tokens += tok;
-                d.cost += cost;
-            }
-
-            agent.total_tokens += tok;
-            agent.total_cost += cost;
-            agent.total_calls += 1;
-            if day == today {
-                agent.today_tokens += tok;
-                agent.today_cost += cost;
-            }
         }
     }
 
@@ -375,13 +571,57 @@ fn parse_claude(today: &str) -> AgentUsage {
     }
     agent.by_day = by_day;
 
-    // Second pass: reliability (retries/corrections/stabilization) per conversation.
-    agent.reliability = compute_reliability(&root);
+    agent.reliability = finish_reliability(rel);
+    agent.tasks = trim_tasks(tasks);
 
     if agent.total_calls == 0 {
         agent.note = Some("No usage recorded yet".into());
     }
     agent
+}
+
+// Best available human label for a session: the agent's own title, else the
+// opening prompt (trimmed to a headline), else the session id.
+fn task_title(ai: Option<String>, first_user: Option<String>, id: &str) -> String {
+    if let Some(t) = ai {
+        return t;
+    }
+    if let Some(u) = first_user {
+        let words: Vec<&str> = u.split_whitespace().take(9).collect();
+        if !words.is_empty() {
+            let mut s = words.join(" ");
+            if s.len() > 72 {
+                s.truncate(72);
+            }
+            return s;
+        }
+    }
+    // Last 8 chars of the id: for both a Claude uuid and a Codex
+    // `rollout-<date>-<uuid>` stem that lands on the distinguishing part.
+    let n = id.chars().count();
+    format!(
+        "Session {}",
+        id.chars().skip(n.saturating_sub(8)).collect::<String>()
+    )
+}
+
+// Clamp a money figure to a true non-negative. `f64::sum()` seeds from -0.0, so
+// an empty sum of costs carries the sign bit and would serialize as "-0.0".
+fn nonneg(x: f64) -> f64 {
+    if x > 0.0 {
+        x
+    } else {
+        0.0
+    }
+}
+
+// Ascending by day, most recent MAX_TASKS kept.
+fn trim_tasks(mut tasks: Vec<TaskCost>) -> Vec<TaskCost> {
+    tasks.sort_by(|a, b| a.day.cmp(&b.day));
+    if tasks.len() > MAX_TASKS {
+        tasks = tasks.split_off(tasks.len() - MAX_TASKS);
+    }
+    tasks
 }
 
 // Flatten a Claude Code message's `content` to plain text, DROPPING tool_result
@@ -560,95 +800,19 @@ fn normalize_error(raw: &str) -> String {
     }
 }
 
-// Reliability analysis, ported from skillops. Each conversation file: retryDepth
-// = user messages after the first assistant reply; corrections = those with a
-// fix/broken cue; stabilized = ended on assistant with retryDepth <= 2.
-fn compute_reliability(root: &std::path::Path) -> Option<Reliability> {
-    let mut files = Vec::new();
-    jsonl_files(&std::path::PathBuf::from(root), 0, &mut files);
-    if files.is_empty() {
-        return None;
-    }
-
-    let mut retry_depths: Vec<u64> = Vec::new();
-    let mut stabilized_count: u64 = 0;
-    let mut correction_freq: HashMap<String, u64> = HashMap::new();
-    // Real tool failures, deduped per conversation, counted across sessions.
-    let mut error_freq: HashMap<String, u64> = HashMap::new();
-    // Skill-worthy workflows: (normalized title -> [display title, repeat count]).
-    let mut skill_titles: HashMap<String, (String, u64)> = HashMap::new();
-
-    for f in &files {
-        let Ok(file) = fs::File::open(f) else { continue };
-        // Roles in order, plus per-conversation correction set.
-        let mut roles: Vec<char> = Vec::new(); // 'u' | 'a'
-        let mut first_assistant: Option<usize> = None;
-        let mut convo_corrections: std::collections::HashSet<String> = Default::default();
-        let mut convo_errors: std::collections::HashSet<String> = Default::default();
-        let mut session_title: Option<String> = None;
-        let mut session_used_skill = false;
-
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.is_empty() {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if let Some(t) = ai_title(&v) {
-                session_title = Some(t); // last title wins (final summary)
-            }
-            if uses_skill(&v) {
-                session_used_skill = true;
-            }
-            // Real tool failures (from either role's tool_result blocks).
-            for e in tool_errors(&v) {
-                convo_errors.insert(e);
-            }
-            if is_assistant(&v) {
-                if first_assistant.is_none() {
-                    first_assistant = Some(roles.len());
-                }
-                roles.push('a');
-            } else if let Some(text) = user_text(&v) {
-                // Only count corrections from user turns AFTER the agent started.
-                if first_assistant.is_some() {
-                    for c in extract_corrections(&text) {
-                        convo_corrections.insert(c);
-                    }
-                }
-                roles.push('u');
-            }
-        }
-        for e in convo_errors {
-            *error_freq.entry(e).or_insert(0) += 1;
-        }
-
-        let Some(fa) = first_assistant else { continue };
-        // retryDepth = user turns after the first assistant reply.
-        let retry_depth = roles[fa + 1..].iter().filter(|&&r| r == 'u').count() as u64;
-        let last_is_assistant = roles.last() == Some(&'a');
-        if last_is_assistant && retry_depth <= 2 {
-            stabilized_count += 1;
-        }
-        retry_depths.push(retry_depth);
-        for c in convo_corrections {
-            *correction_freq.entry(c).or_insert(0) += 1;
-        }
-
-        // Skill-worthy = a substantial task (real title, several turns) done WITHOUT
-        // using any skill. That's the "you should make a skill for this" signal.
-        let turns = roles.len() as u64;
-        if !session_used_skill && turns >= 4 {
-            if let Some(title) = session_title {
-                if is_task_title(&title) {
-                    let key = title_key(&title);
-                    let e = skill_titles.entry(key).or_insert((title.clone(), 0));
-                    e.1 += 1;
-                }
-            }
-        }
-    }
+// Reliability scoring, ported from skillops. The per-session accumulation now
+// happens inline in `parse_claude` (one pass over the transcripts); this turns
+// those accumulators into the published score. retryDepth = user messages after
+// the first assistant reply; corrections = those with a fix/broken cue;
+// stabilized = ended on assistant with retryDepth <= 2.
+fn finish_reliability(acc: RelAcc) -> Option<Reliability> {
+    let RelAcc {
+        retry_depths,
+        stabilized: stabilized_count,
+        correction_freq,
+        error_freq,
+        skill_titles,
+    } = acc;
 
     let total = retry_depths.len() as u64;
     if total == 0 {
@@ -706,7 +870,18 @@ fn compute_reliability(root: &std::path::Path) -> Option<Reliability> {
     })
 }
 
-fn parse_codex(today: &str) -> AgentUsage {
+// Codex session events. `event_msg` payloads carry the conversation turns
+// (`user_message` / `agent_message`), which is what we count re-prompts from —
+// the `response_item` mirror of the same turns also contains injected developer
+// context, so counting both would double-count.
+fn codex_event(v: &serde_json::Value) -> Option<&str> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("event_msg") {
+        return None;
+    }
+    v.pointer("/payload/type").and_then(|t| t.as_str())
+}
+
+fn parse_codex(today: &str, cutoff: &str) -> AgentUsage {
     let mut agent = AgentUsage {
         agent: "codex".into(),
         ..Default::default()
@@ -725,15 +900,31 @@ fn parse_codex(today: &str) -> AgentUsage {
 
     let mut models: HashMap<String, ModelUsage> = HashMap::new();
     let mut days: HashMap<String, DayUsage> = HashMap::new();
+    let mut tasks: Vec<TaskCost> = Vec::new();
 
     // Each session file carries a CUMULATIVE total_token_usage that grows over
     // the session; we take the LAST token_count event per file as that session's
     // total, and attribute it to the session's date + model.
+    //
+    // Because that counter is cumulative, rework spend falls out for free: snap
+    // it at the moment of the first re-prompt, and everything after that
+    // snapshot is what the retries cost.
     for f in &files {
         let Ok(file) = fs::File::open(f) else { continue };
         let mut model = String::from("gpt-5");
         let mut day = String::new();
         let mut last_total: Option<(u64, u64, u64)> = None; // (input, cached, output)
+        // Cumulative-counter snapshot taken when a correction turn starts; the
+        // delta up to the next non-correction prompt is that retry's cost.
+        let mut rework_mark: Option<(u64, u64, u64)> = None;
+        let mut rework_tokens = 0u64;
+        let mut rework_pairs: Vec<((u64, u64, u64), (u64, u64, u64))> = Vec::new();
+        let mut title: Option<String> = None;
+        let mut saw_agent = false;
+        let mut last_was_agent = false;
+        let mut last_user_was_correction = false;
+        let mut retries = 0u64;
+        let mut turns = 0u64;
 
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if line.is_empty() {
@@ -757,15 +948,55 @@ fn parse_codex(today: &str) -> AgentUsage {
                 let g = |k: &str| tt.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
                 last_total = Some((g("input_tokens"), g("cached_input_tokens"), g("output_tokens")));
             }
+
+            match codex_event(&v) {
+                Some("user_message") => {
+                    turns += 1;
+                    let text = v
+                        .pointer("/payload/message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("");
+                    if saw_agent {
+                        let correction = contains_correction_cue(text);
+                        last_user_was_correction = correction;
+                        let now = last_total.unwrap_or((0, 0, 0));
+                        match (correction, rework_mark) {
+                            // Correction starts: snapshot the cumulative counter.
+                            (true, None) => {
+                                retries += 1;
+                                rework_mark = Some(now);
+                            }
+                            (true, Some(_)) => retries += 1, // still fixing
+                            // New work: close the open rework interval.
+                            (false, Some(mark)) => {
+                                rework_pairs.push((mark, now));
+                                rework_tokens += (now.0 + now.2).saturating_sub(mark.0 + mark.2);
+                                rework_mark = None;
+                            }
+                            (false, None) => {}
+                        }
+                    } else if title.is_none() && !text.trim().is_empty() {
+                        title = Some(text.split_whitespace().take(9).collect::<Vec<_>>().join(" "));
+                    }
+                    last_was_agent = false;
+                }
+                Some("agent_message") => {
+                    turns += 1;
+                    saw_agent = true;
+                    last_was_agent = true;
+                }
+                _ => {}
+            }
         }
 
         if let Some((inp, cached, out)) = last_total {
             // input_tokens here is the total; cached is the subset priced cheaper.
-            let uncached = inp.saturating_sub(cached);
-            let (pin, pout, _pcw, pcr) = pricing(&model);
-            let cost = uncached as f64 / 1e6 * pin
-                + cached as f64 / 1e6 * pcr
-                + out as f64 / 1e6 * pout;
+            let price = |i: u64, c: u64, o: u64| {
+                let uncached = i.saturating_sub(c);
+                let (pin, pout, _pcw, pcr) = pricing(&model);
+                uncached as f64 / 1e6 * pin + c as f64 / 1e6 * pcr + o as f64 / 1e6 * pout
+            };
+            let cost = price(inp, cached, out);
             let tok = inp + out;
 
             let m = models.entry(model.clone()).or_insert_with(|| ModelUsage {
@@ -792,8 +1023,42 @@ fn parse_codex(today: &str) -> AgentUsage {
                 agent.today_tokens += tok;
                 agent.today_cost += cost;
             }
+
+            if cost > 0.0 && day.as_str() >= cutoff {
+                // A correction still open at end of session runs to the end.
+                if let Some(mark) = rework_mark {
+                    rework_pairs.push((mark, (inp, cached, out)));
+                    rework_tokens += tok.saturating_sub(mark.0 + mark.2);
+                }
+                // Each interval's cost = cumulative-at-end minus cumulative-at-
+                // start. Clamped at 0: the counter resets on context compaction.
+                let r_cost: f64 = rework_pairs
+                    .iter()
+                    .map(|(a, b)| (price(b.0, b.1, b.2) - price(a.0, a.1, a.2)).max(0.0))
+                    .sum();
+                let r_tokens = rework_tokens.min(tok);
+                let id = f
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("session")
+                    .to_string();
+                tasks.push(TaskCost {
+                    title: task_title(title, None, &id),
+                    id,
+                    agent: "codex".into(),
+                    day: day.clone(),
+                    cost,
+                    tokens: tok,
+                    turns,
+                    retries,
+                    retry_cost: nonneg(r_cost.min(cost)),
+                    retry_tokens: r_tokens,
+                    completed: last_was_agent && !last_user_was_correction,
+                });
+            }
         }
     }
+    agent.tasks = trim_tasks(tasks);
 
     let mut by_model: Vec<ModelUsage> = models.into_values().collect();
     by_model.sort_by(|a, b| b.cost.partial_cmp(&a.cost).unwrap_or(std::cmp::Ordering::Equal));
@@ -816,9 +1081,22 @@ fn parse_codex(today: &str) -> AgentUsage {
 pub fn read_local_agents() -> LocalAgents {
     // Today in local time as YYYY-MM-DD, derived without extra deps.
     let today = today_local();
+    // Per-task rows are only kept for the last 30 days — that's the widest
+    // window the UI offers, and it bounds the IPC payload.
+    let cutoff = days_ago(30);
     LocalAgents {
-        agents: vec![parse_claude(&today), parse_codex(&today)],
+        agents: vec![parse_claude(&today, &cutoff), parse_codex(&today, &cutoff)],
     }
+}
+
+// Local date N days back, as YYYY-MM-DD.
+fn days_ago(n: i64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    ymd_from_unix(secs + local_utc_offset_secs() - n * 86_400)
 }
 
 // Local date as YYYY-MM-DD. Uses the system clock; good enough for daily buckets.
@@ -870,4 +1148,46 @@ fn local_utc_offset_secs() -> i64 {
             Some(sign * (h * 3600 + m * 60))
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod smoke {
+    use super::*;
+
+    // Runs the real parser over the developer's own transcripts and checks the
+    // invariants the UI relies on. Ignored by default: it reads the whole
+    // ~/.claude and ~/.codex tree, which is slow and machine-specific.
+    // Run with: cargo test --lib -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn task_invariants_hold_on_real_data() {
+        let cutoff = days_ago(30);
+        let la = read_local_agents();
+        for a in &la.agents {
+            assert!(a.tasks.len() <= MAX_TASKS);
+            let mut prev = String::new();
+            for t in &a.tasks {
+                assert!(t.cost > 0.0, "{} priced a $0 task", a.agent);
+                assert!(t.retry_cost >= 0.0, "{} negative retry cost", t.id);
+                assert!(
+                    t.retry_cost <= t.cost + 1e-9,
+                    "{}: retry ${} > total ${}",
+                    t.id,
+                    t.retry_cost,
+                    t.cost
+                );
+                assert!(t.retry_tokens <= t.tokens, "{} retry tokens > total", t.id);
+                assert!(t.day >= cutoff, "{} is older than the cutoff", t.day);
+                assert!(t.day >= prev, "tasks must be ascending by day");
+                assert!(!t.title.is_empty());
+                prev = t.day.clone();
+            }
+            println!(
+                "{}: {} tasks, ${:.2} total",
+                a.agent,
+                a.tasks.len(),
+                a.total_cost
+            );
+        }
+    }
 }

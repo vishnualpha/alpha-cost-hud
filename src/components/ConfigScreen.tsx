@@ -13,6 +13,7 @@ interface ConfigScreenProps {
   onToggleDemo: (on: boolean) => void;
   onSetPlan: (plan: Settings["planMode"]) => void;
   onSetBudget: (budget: number) => void;
+  onOpenTrace: () => void;
   onDisconnect: () => void;
   onCancel?: () => void;
 }
@@ -26,6 +27,7 @@ export function ConfigScreen({
   onToggleDemo,
   onSetPlan,
   onSetBudget,
+  onOpenTrace,
   onDisconnect,
   onCancel,
 }: ConfigScreenProps) {
@@ -144,6 +146,7 @@ export function ConfigScreen({
 
           <PlanRow settings={settings} onSetPlan={onSetPlan} />
           <BudgetRow settings={settings} onSetBudget={onSetBudget} />
+          <TraceRow onOpenTrace={onOpenTrace} />
           <DemoRow settings={settings} onToggleDemo={onToggleDemo} />
 
           <div className="config-actions">
@@ -247,5 +250,24 @@ function DemoRow({
         <span className="hint">Show sample data — no account needed</span>
       </span>
     </label>
+  );
+}
+
+// Coding IDEs give us cost per task for free (a session IS a task). For any
+// other agent or workflow, point us at its trace and we compute the same thing.
+function TraceRow({ onOpenTrace }: { onOpenTrace: () => void }) {
+  return (
+    <div className="trace-row">
+      <span>
+        <b>Cost per task</b>
+        <small>
+          Your coding sessions are priced automatically. For any other agent or
+          workflow, analyze its trace.
+        </small>
+      </span>
+      <button type="button" className="btn small" onClick={onOpenTrace}>
+        Analyze a trace
+      </button>
+    </div>
   );
 }

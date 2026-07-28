@@ -4,8 +4,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import type { PollState } from "../usePolling";
 import type { ProviderResult } from "../providers/types";
-import type { LocalAgents, PlanMode, TimeRange } from "../localAgents";
-import { agentWindow, budgetStatus, grade, mergedReliability, RANGE_LABEL } from "../localAgents";
+import type { LocalAgents, PlanMode, TimeRange, TaskStats } from "../localAgents";
+import {
+  agentWindow,
+  budgetStatus,
+  grade,
+  mergedReliability,
+  RANGE_LABEL,
+  taskStats,
+  tasksInRange,
+} from "../localAgents";
+import type { TraceAnalysis } from "../trace";
 import { useCountUp } from "../useCountUp";
 import alphaLogo from "../assets/alpha-logo.png";
 import "../carousel.css";
@@ -83,12 +92,14 @@ interface CarouselProps {
   poll: PollState;
   providers: ProviderResult[];
   local: LocalAgents | null;
+  trace: TraceAnalysis | null;
   planMode: PlanMode;
   demo: boolean;
   gatewayUrl: string; // the connected gateway base URL ("" if not connected)
   dailyBudget: number; // 0 = not set
   onOpenConfig: () => void;
   onOpenProviders: () => void;
+  onOpenTrace: () => void;
   onHide: () => void;
 }
 
@@ -128,10 +139,125 @@ function streakLine(local: LocalAgents | null, dailyBudget: number): string {
   return `<span style="color:var(--green)">● On track</span> <span style="opacity:.7">· $${left.toFixed(2)} left today</span>`;
 }
 
+// Plain-dollar money for the compact tiles (money() emits markup for the hero).
+function usd(v: number): string {
+  if (v >= 1000) return `$${(v / 1000).toFixed(1)}K`;
+  if (v >= 100) return `$${Math.round(v)}`;
+  if (v > 0 && v < 0.01) return "&lt;$0.01";
+  return `$${v.toFixed(2)}`;
+}
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const plural = (n: number, one: string, many = `${one}s`) =>
+  `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+// The three tiles every cost-per-task view leads with.
+//
+// Cost per task and cost per outcome share a tile: they're the SAME number when
+// every task landed, and two identical tiles just waste the row. Shown side by
+// side, the pair reads as one fact — and the gap between them (spend on work
+// that never finished) is visible at a glance instead of needing a comparison.
+function taskTiles(
+  perTask: number,
+  perOutcome: number,
+  retries: number,
+  retryShare: number,
+): string {
+  const same = Math.abs(perTask - perOutcome) < 0.005;
+  const pair = same ? usd(perTask) : `${usd(perTask)} <span>/</span> ${usd(perOutcome)}`;
+  return `<div class="proj tight">
+    <div class="wide"><b class="pair">${pair}</b><small>per task / outcome</small></div>
+    <div><b>${retries.toLocaleString()}</b><small>retries</small></div>
+    <div><b${retryShare >= 0.25 ? ' style="color:var(--red)"' : ""}>${Math.round(retryShare * 100)}%</b><small>retry cost</small></div>
+  </div>`;
+}
+
+// One task row: name, retry badge, cost. Green dot = landed, red = didn't.
+function taskRow(title: string, completed: boolean, retries: number, cost: number): string {
+  return `<div class="imp-row">
+    <span class="imp-dot" style="background:${completed ? "var(--green)" : "var(--red)"}"></span>
+    <span class="imp-txt">${esc(title)}</span>
+    ${retries > 0 ? `<span class="imp-n">${retries}×</span>` : ""}
+    <span class="imp-cost">${usd(cost)}</span>
+  </div>`;
+}
+
+// COST PER TASK — for a coding IDE, one task = one session. The headline isn't
+// total spend, it's what a unit of work costs and how much of that was rework.
+function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string, hasTrace: boolean): Slide {
+  const cta = hasTrace
+    ? ""
+    : `<div class="cta-slim" id="opentrace">Not a coding IDE? Analyze an agent trace →</div>`;
+
+  if (!stats) {
+    return {
+      name: "Cost per task",
+      list: true,
+      alpha: "Alpha prices <b>every agent's task</b> — not just your IDE",
+      html:
+        `<div class="stitle">Cost per task <span class="sub">sessions · ${rangeLabel}</span></div>` +
+        `<div style="font-size:11px;color:var(--muted);padding:6px 0">No coding-agent sessions in this window.</div>` +
+        `<div class="cta-slim" id="opentrace">Analyze an agent trace instead →</div>`,
+    };
+  }
+
+  // The comparison that makes the number actionable: what a task costs when it
+  // goes right vs. when you have to correct it. Only shown when both cohorts
+  // exist — otherwise the foot stays short, since the tiles above already carry
+  // the retry count and retry share.
+  const bothCohorts = stats.retriedTasks > 0 && stats.retriedTasks < stats.tasks;
+  const multiple = stats.cleanCost > 0 ? stats.correctedCost / stats.cleanCost : 0;
+  const compare = bothCohorts
+    ? ` · clean <b>${usd(stats.cleanCost)}</b> → corrected <b style="color:var(--red)">${usd(stats.correctedCost)}</b>${
+        multiple >= 1.1 ? ` (${multiple.toFixed(1)}×)` : ""
+      }`
+    : "";
+
+  return {
+    name: "Cost per task",
+    list: true,
+    alpha: "Alpha prices <b>every agent's task</b> — not just your IDE",
+    // The CTA sits directly under the metric tiles — the moment you've read what
+    // a task costs is the moment "…and my other agents?" lands. The task list
+    // goes last, so it's the part that scrolls when there's a lot of it.
+    html:
+      `<div class="stitle">Cost per task <span class="sub">sessions · ${rangeLabel}</span></div>` +
+      taskTiles(stats.costPerTask, stats.costPerOutcome, stats.retries, stats.retryShare) +
+      cta +
+      `<div class="imp-foot tight">${plural(stats.tasks, "task")} · ${stats.completed} landed${compare}</div>` +
+      `<div class="imp-head" style="margin-top:10px">Priciest tasks <span class="imp-sub">retries ×</span></div>` +
+      stats.top
+        .slice(0, 3)
+        .map((t) => taskRow(t.title, t.completed, t.retries, t.cost))
+        .join(""),
+  };
+}
+
+// UPLOADED TRACE — the same three questions for an agent that isn't a coding IDE.
+function traceSlide(t: TraceAnalysis): Slide {
+  return {
+    name: "Trace",
+    list: true,
+    alpha: "Alpha computes this <b>live</b> — no file to upload",
+    html:
+      `<div class="stitle">Cost per task <span class="sub">${esc(t.file)}</span></div>` +
+      taskTiles(t.cost_per_task, t.cost_per_outcome, t.retries, t.retry_share) +
+      `<div class="cta-slim" id="opentrace">Analyze another trace →</div>` +
+      `<div class="imp-foot tight">${plural(t.task_count, "task")} · ${t.completed.toLocaleString()} completed · retries cost <b style="color:var(--red)">${usd(t.retry_cost)}</b></div>` +
+      `<div class="imp-head" style="margin-top:10px">Most expensive <span class="imp-sub">retries ×</span></div>` +
+      t.tasks
+        .slice(0, 3)
+        .map((x) => taskRow(x.name === x.id ? x.id : `${x.name} · ${x.id}`, x.completed, x.retries, x.cost))
+        .join(""),
+  };
+}
+
 function buildSlides(
   poll: PollState,
   providers: ProviderResult[],
   local: LocalAgents | null,
+  trace: TraceAnalysis | null,
   planMode: PlanMode,
   gatewayUrl: string,
   range: TimeRange,
@@ -355,7 +481,6 @@ function buildSlides(
   // should become a reusable skill. (score kept as a small footnote.)
   let reliabilitySlide: Slide | null = null;
   if (rel && g && (rel.errors_to_fix.length || rel.skill_candidates.length)) {
-    const esc = (s: string) => s.replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
     const item = (dot: string, phrase: string, n: number) =>
       `<div class="imp-row"><span class="imp-dot" style="background:${dot}"></span><span class="imp-txt">${cap(esc(phrase))}</span><span class="imp-n">${n}×</span></div>`;
@@ -385,19 +510,25 @@ function buildSlides(
     };
   }
 
+  // Cost per TASK, windowed like everything else. This is the unit that matters:
+  // a total tells you what you spent, this tells you what a unit of work costs.
+  const stats = taskStats(tasksInRange((local?.agents ?? []).filter((a) => a.available), range));
+
   const base: Slide[] = [
     today,
     { name: "By provider", list: true, alpha: msg.providers, html: providersHtml },
     { name: "Top models", list: true, alpha: msg.models, html: modelsHtml },
     { name: "Local agents", list: true, alpha: msg.local, html: localHtml },
+    costPerTaskSlide(stats, rangeLabel, !!trace),
   ];
+  if (trace) base.push(traceSlide(trace));
   if (reliabilitySlide) base.push(reliabilitySlide);
   if (fleetSlide) base.push(fleetSlide);
   base.push({ name: "Savings", html: savingsHtml });
   return base;
 }
 
-export function Carousel({ poll, providers, local, planMode, demo, gatewayUrl, dailyBudget, onOpenConfig, onOpenProviders, onHide }: CarouselProps) {
+export function Carousel({ poll, providers, local, trace, planMode, demo, gatewayUrl, dailyBudget, onOpenConfig, onOpenProviders, onOpenTrace, onHide }: CarouselProps) {
   const [idx, setIdx] = useState(0);
   const [paused, setPaused] = useState(false);
   const [range, setRange] = useState<TimeRange>("today");
@@ -419,7 +550,7 @@ export function Carousel({ poll, providers, local, planMode, demo, gatewayUrl, d
   const alphaTarget = connected ? dashboardUrl(gatewayUrl) : MARKETING_URL;
   const footLabel = connected ? "your dashboard ↗" : "thealpha.ai ↗";
 
-  const slides = buildSlides(poll, providers, local, planMode, gatewayUrl, range, dailyBudget);
+  const slides = buildSlides(poll, providers, local, trace, planMode, gatewayUrl, range, dailyBudget);
   const n = slides.length;
   const i = Math.min(idx, n - 1);
   const cur = slides[i];
@@ -436,7 +567,9 @@ export function Carousel({ poll, providers, local, planMode, demo, gatewayUrl, d
     el.innerHTML = cur.html;
     const cta = el.querySelector("#tryalpha");
     if (cta) cta.addEventListener("click", () => openUrl(alphaTarget).catch(() => {}));
-  }, [i, cur.html, cur.list, alphaTarget]);
+    const tr = el.querySelector("#opentrace");
+    if (tr) tr.addEventListener("click", onOpenTrace);
+  }, [i, cur.html, cur.list, alphaTarget, onOpenTrace]);
 
   // During count-up, patch ONLY the hero money/tokens text nodes (hero slide),
   // leaving the sparkline and everything else untouched.

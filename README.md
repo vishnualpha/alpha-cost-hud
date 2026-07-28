@@ -23,6 +23,8 @@ A compact carousel that auto-advances through:
   from disk (`~/.claude`, `~/.codex`). Zero setup, no API key. Because these are
   usually flat-fee subscriptions, the number is shown as *API-equivalent value*
   (what the tokens would cost at pay-as-you-go rates).
+- **Cost per task** — what one *unit of work* costs, plus how much of that was
+  **rework**. See [below](#cost-per-task-and-what-retries-cost).
 - **Savings** — what smarter routing could save
 
 ### Where the numbers come from
@@ -40,6 +42,62 @@ A compact carousel that auto-advances through:
 but can't *read* your past spend — that's the provider's own limitation, not
 ours. OpenAI and Anthropic only expose cost to an org admin key. The reliable,
 zero-setup sources are your **local agents**, which log every request to disk.
+
+## Cost per task — and what retries cost
+
+A daily total tells you what you spent. It doesn't tell you whether that was
+cheap. For that you need the cost of **one unit of work**, and how much of it
+you paid twice for.
+
+|  | What it means |
+|---|---|
+| **Cost per task** | Mean spend per task. |
+| **Cost per outcome** | Total spend ÷ tasks that actually *landed*. Always ≥ cost per task — the gap is what you paid for work that didn't finish. |
+| **Retries** | Times you had to *correct* the agent. |
+| **Retry cost** | What the agent spent working on those corrections — the price of not getting it right the first time. |
+
+### In a coding IDE, a task is a session
+
+Claude Code and Codex already write one transcript per session, so no setup is
+needed — the HUD reads them the same way it reads cost.
+
+- A **retry** is a re-prompt that carries a correction cue (*"that's broken"*,
+  *"fix the…"*, *"still failing"*). A plain follow-up — *"now do the next
+  thing"* — is new work, not a retry. This distinction matters: a long coding
+  session is *mostly* re-prompts, so counting all of them would report ~100%
+  rework and tell you nothing.
+- **Retry cost** is the spend from a correction until your next non-correction
+  prompt.
+- A task **landed** if the agent had the last word and you weren't still
+  correcting it.
+
+These are heuristics read out of a transcript, not a ground-truth label. They're
+useful as a trend and a relative comparison ("this week's rework doubled"),
+not as an invoice line.
+
+### For everything else, hand it a trace
+
+Any other agent or workflow — LangGraph, CrewAI, an OTel-instrumented service,
+your own JSONL — gets the same numbers from its trace. Open the ⚙ gear →
+**Analyze a trace**, then drop the file on the window or pick it.
+
+- **Formats**: JSON, JSON Lines, or a JSON object wrapping a record list. There
+  are no per-vendor adapters — the parser walks the JSON and normalizes key
+  names, so OpenAI/Anthropic request logs, OpenTelemetry GenAI spans, and
+  LangSmith/LangGraph exports all work as-is.
+- **Needs**: per-call token counts (`input_tokens`/`prompt_tokens`,
+  `output_tokens`/`completion_tokens`, `gen_ai.usage.*`, …) or a `cost` field.
+  A reported cost always wins over a computed one.
+- **Tasks** are grouped by whatever id the trace carries — `trace_id`,
+  `session_id`, `conversation_id`, `run_id`, and friends. With no such id, the
+  whole file is treated as one task (and the HUD says so).
+- **Retries** come from an explicit `retry`/`attempt` field, or from a failed
+  step followed by the same step repeating.
+- Nested traces are handled: when a parent span rolls up its children's usage,
+  only the leaves are counted, so the bill isn't doubled.
+
+The file is read on your machine, in-process. Nothing is uploaded, and only the
+computed numbers are saved.
 
 ## Privacy
 

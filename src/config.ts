@@ -13,6 +13,9 @@ function store(): Promise<Store> {
   return storePromise;
 }
 
+/** The shared non-secret store, for other modules that persist small state. */
+export const appStore = store;
+
 export interface Settings {
   baseUrl: string;
   workspaceId: string;
