@@ -66,7 +66,17 @@ export function TraceScreen({ analysis, onAnalyzed, onClose }: TraceScreenProps)
           <img className="hud-logo" src={alphaLogo} alt="Alpha" draggable={false} />
           Cost per task · trace
         </span>
-        <button className="icon-btn" title="Done" onClick={onClose}>
+        {/* The bar starts a window drag on mousedown. Without stopping
+            propagation here, Windows enters its native modal move loop on
+            mousedown and swallows the mouseup — so onClick never fires and this
+            button silently does nothing. (macOS only drags once the mouse
+            moves, which is why it works there and not on Windows.) */}
+        <button
+          className="icon-btn"
+          title="Done"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={onClose}
+        >
           ✓
         </button>
       </div>

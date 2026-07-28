@@ -61,7 +61,15 @@ export function ProvidersScreen({ onClose }: ProvidersScreenProps) {
           <img className="hud-logo" src={alphaLogo} alt="Alpha" draggable={false} />
           Direct providers
         </span>
-        <button className="icon-btn" title="Done" onClick={onClose}>
+        {/* Must stop propagation: the bar starts a window drag on mousedown,
+            and on Windows that native move loop eats the mouseup, so onClick
+            would never fire. Same guard as the config screen's close button. */}
+        <button
+          className="icon-btn"
+          title="Done"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={onClose}
+        >
           ✓
         </button>
       </div>
