@@ -1,6 +1,6 @@
 [package]
 name = "alpha-cost-hud"
-version = "0.1.6"
+version = "0.1.7"
 description = "Always-on-top LLM fleet cost HUD"
 authors = ["Alpha"]
 edition = "2021"
