@@ -14,6 +14,8 @@ import type { GatewayConfig } from "./gateway";
 import { usePolling } from "./usePolling";
 import { useProviders } from "./useProviders";
 import { useLocalAgents } from "./useLocalAgents";
+import { useKeyUsage, aggregateKeys } from "./useKeyUsage";
+import { RANGE_LABEL, type TimeRange } from "./localAgents";
 import { Hud } from "./components/Hud";
 import { ConfigScreen } from "./components/ConfigScreen";
 import { ProvidersScreen } from "./components/ProvidersScreen";
@@ -28,6 +30,9 @@ export function App() {
   const [showConfig, setShowConfig] = useState(false);
   const [showProviders, setShowProviders] = useState(false);
   const [showTrace, setShowTrace] = useState(false);
+  // Lifted out of the carousel: the providers screen scopes its per-key list by
+  // the same Today/Week/Month range.
+  const [range, setRange] = useState<TimeRange>("today");
   const [trace, setTrace] = useState<TraceAnalysis | null>(null);
 
   // Load persisted settings + keychain key on boot.
@@ -60,6 +65,10 @@ export function App() {
   const realPoll = usePolling(config);
   const realProviders = useProviders();
   const realLocal = useLocalAgents();
+  // Per-API-key rows are fetched once at day grain (widest window) and windowed
+  // client-side, so the range toggle costs no network round trip.
+  const keyUsage = useKeyUsage();
+  const keys = aggregateKeys(keyUsage.rows, range);
 
   // In demo mode, feed the UI mock data. Otherwise show REAL data, falling back
   // to sample ONLY for the visual slides that would otherwise look empty
@@ -73,6 +82,20 @@ export function App() {
   const local = demo ? MOCK_LOCAL : realLocal.data;
   // Demo shows a sample trace only when the user hasn't analyzed a real one.
   const shownTrace = demo ? trace ?? MOCK_TRACE : trace;
+
+  // The key the HUD reports on. A stale id (key deleted, or no usage in the
+  // window) falls back to "all keys" rather than showing an empty HUD.
+  const selectedKey = keys.find((k) => k.keyId === settings?.selectedKeyId) ?? null;
+
+  const setSelectedKey = useCallback(
+    async (keyId: string | null) => {
+      if (!settings) return;
+      const next = { ...settings, selectedKeyId: keyId };
+      await saveSettings(next);
+      setSettings(next);
+    },
+    [settings],
+  );
 
   const handleTrace = useCallback(async (a: TraceAnalysis | null) => {
     setTrace(a);
@@ -160,9 +183,15 @@ export function App() {
   if (showProviders) {
     return (
       <ProvidersScreen
+        keys={keys}
+        rangeLabel={RANGE_LABEL[range]}
+        keysLoading={keyUsage.loading}
+        selectedKeyId={settings.selectedKeyId}
+        onSelectKey={setSelectedKey}
         onClose={() => {
           setShowProviders(false);
           realProviders.refresh(); // re-poll after key changes
+          keyUsage.refresh();
         }}
       />
     );
@@ -184,6 +213,9 @@ export function App() {
       providers={providers}
       local={local}
       trace={shownTrace}
+      selectedKey={selectedKey}
+      range={range}
+      onRange={setRange}
       planMode={settings.planMode}
       clickThrough={settings.clickThrough}
       demo={demo}

@@ -159,6 +159,7 @@ pub fn run() {
             keychain::get_provider_key,
             keychain::clear_provider_key,
             local_agents::read_local_agents,
+            local_agents::price_usage,
             trace::analyze_trace,
         ])
         .setup(|app| {

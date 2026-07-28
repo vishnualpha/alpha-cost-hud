@@ -84,6 +84,52 @@ pub(crate) fn is_priced(model: &str) -> bool {
     price_table().rules.iter().any(|r| m.starts_with(&r.prefix))
 }
 
+/// A block of token usage to price, from any source.
+///
+/// Provider admin APIs report per-API-key TOKENS but not per-API-key COST —
+/// Anthropic's cost_report groups only by description/workspace, OpenAI's costs
+/// endpoint only by line_item/project. So per-key spend is computed here, from
+/// the same `pricing.json` table the local agents use, rather than invented in
+/// the frontend with a second copy of the rates.
+#[derive(Deserialize)]
+pub struct UsageBlock {
+    pub model: String,
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+}
+
+#[derive(Serialize)]
+pub struct PricedBlock {
+    pub cost: f64,
+    /// False when no rule matched and the default rate was applied — the caller
+    /// surfaces this so a mystery model never silently misprices a total.
+    pub priced: bool,
+}
+
+/// Price a batch of usage blocks in one IPC round trip.
+#[tauri::command]
+pub fn price_usage(items: Vec<UsageBlock>) -> Vec<PricedBlock> {
+    items
+        .into_iter()
+        .map(|u| {
+            let (pin, pout, pcw, pcr) = pricing(&u.model);
+            PricedBlock {
+                cost: u.input as f64 / 1e6 * pin
+                    + u.output as f64 / 1e6 * pout
+                    + u.cache_write as f64 / 1e6 * pcw
+                    + u.cache_read as f64 / 1e6 * pcr,
+                priced: is_priced(&u.model),
+            }
+        })
+        .collect()
+}
+
 #[derive(Serialize, Default, Clone, Debug)]
 pub struct ModelUsage {
     pub model: String,

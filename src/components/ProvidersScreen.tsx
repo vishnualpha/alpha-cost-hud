@@ -3,13 +3,30 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import { getProviderKey, saveProviderKey, clearProviderKey } from "../config";
 import { CONNECTOR_LIST } from "../providers/connectors";
+import type { KeyUsage } from "../providers/types";
 import alphaLogo from "../assets/alpha-logo.png";
 
 interface ProvidersScreenProps {
   onClose: () => void;
+  keys: KeyUsage[];
+  keysLoading: boolean;
+  selectedKeyId: string | null;
+  onSelectKey: (keyId: string | null) => void;
+  /** Active Today/Week/Month range — the key costs below are scoped to it. */
+  rangeLabel: string;
 }
 
-export function ProvidersScreen({ onClose }: ProvidersScreenProps) {
+const keyMoney = (v: number) =>
+  v >= 100 ? `$${Math.round(v).toLocaleString()}` : v > 0 && v < 0.01 ? "<$0.01" : `$${v.toFixed(2)}`;
+
+export function ProvidersScreen({
+  onClose,
+  keys,
+  keysLoading,
+  selectedKeyId,
+  onSelectKey,
+  rangeLabel,
+}: ProvidersScreenProps) {
   // Track a draft key per provider + whether one is already stored.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [stored, setStored] = useState<Record<string, boolean>>({});
@@ -79,6 +96,48 @@ export function ProvidersScreen({ onClose }: ProvidersScreenProps) {
           Track spend directly from a provider. Keys stay in your OS keychain and
           never leave your device.
         </p>
+        {(keys.length > 0 || keysLoading) && (
+          <>
+            <div className="imp-head">
+              Report on <span className="imp-sub">{rangeLabel}</span>
+            </div>
+            <div
+              className={`keyrow${selectedKeyId === null ? " on" : ""}`}
+              onClick={() => onSelectKey(null)}
+            >
+              <span className="keyradio">{selectedKeyId === null ? "\u25c9" : "\u25cb"}</span>
+              <span className="keyname">
+                All API keys
+                <small>{keys.length} key{keys.length === 1 ? "" : "s"} with usage</small>
+              </span>
+              <span className="keycost">{keyMoney(keys.reduce((a, k) => a + k.cost, 0))}</span>
+            </div>
+            {keys.map((k) => (
+              <div
+                key={k.keyId}
+                className={`keyrow${selectedKeyId === k.keyId ? " on" : ""}`}
+                onClick={() => onSelectKey(k.keyId)}
+              >
+                <span className="keyradio">{selectedKeyId === k.keyId ? "\u25c9" : "\u25cb"}</span>
+                <span className="keyname">
+                  {k.name ?? k.keyId}
+                  <small>
+                    {k.provider} · {k.byModel[0]?.model ?? "—"}
+                    {k.fullyPriced ? "" : " · unpriced model"}
+                  </small>
+                </span>
+                <span className="keycost">{keyMoney(k.cost)}</span>
+              </div>
+            ))}
+            <p className="providers-note">
+              Providers report <b>tokens</b> per key but not cost — no provider&apos;s cost
+              endpoint can group by API key. These are computed from those tokens at
+              <b> pricing.json</b> rates, so they track your bill closely but won&apos;t match
+              it to the cent.
+            </p>
+          </>
+        )}
+
         <p className="providers-note">
           Most providers only expose spend to an <b>admin/org key</b> — a normal
           key can make calls but can&apos;t read past cost. For full, reliable cost

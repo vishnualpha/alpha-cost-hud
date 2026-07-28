@@ -200,3 +200,14 @@
 .proj b.pair { font-size:13px; white-space:nowrap; }
 .proj b.pair span { opacity:.45; font-weight:600; margin:0 1px; }
 .imp-foot.tight { margin-top:6px; padding-top:6px; }
+
+/* ---- per-API-key picker ---- */
+.keyrow { display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:9px; cursor:pointer;
+  border:1px solid transparent; transition:.15s; }
+.keyrow:hover { background:rgba(255,255,255,.05); }
+.keyrow.on { background:rgba(230,180,80,.1); border-color:rgba(230,180,80,.28); }
+.keyradio { color:var(--gold); font-size:13px; flex:none; }
+.keyname { flex:1; display:flex; flex-direction:column; gap:1px; font-size:12px; font-weight:600; color:var(--fg);
+  overflow:hidden; }
+.keyname small { font-size:10px; color:var(--muted); font-weight:400; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.keycost { font-size:12px; font-weight:700; color:var(--gold-bright); flex:none; }

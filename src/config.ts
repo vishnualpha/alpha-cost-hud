@@ -25,6 +25,11 @@ export interface Settings {
   planMode: "subscription" | "api";
   /** Daily spend budget in USD. 0 = not set (no budget tracking). */
   dailyBudget: number;
+  /**
+   * Which provider API key the HUD reports on. null = all keys combined.
+   * Stored as the provider's own key id (e.g. "apikey_…" / "key_…").
+   */
+  selectedKeyId: string | null;
   windowSize: "24h" | "7d";
 }
 
@@ -36,6 +41,7 @@ const DEFAULTS: Settings = {
   demoMode: false,
   planMode: "subscription",
   dailyBudget: 0,
+  selectedKeyId: null,
   windowSize: "24h",
 };
 

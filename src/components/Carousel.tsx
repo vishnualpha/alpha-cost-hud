@@ -15,6 +15,7 @@ import {
   tasksInRange,
 } from "../localAgents";
 import type { TraceAnalysis } from "../trace";
+import type { KeyUsage } from "../providers/types";
 import { useCountUp } from "../useCountUp";
 import alphaLogo from "../assets/alpha-logo.png";
 import "../carousel.css";
@@ -93,6 +94,11 @@ interface CarouselProps {
   providers: ProviderResult[];
   local: LocalAgents | null;
   trace: TraceAnalysis | null;
+  /** The API key the HUD is scoped to, or null for all keys. */
+  selectedKey: KeyUsage | null;
+  /** Owned by App: the providers screen scopes its key list by the same range. */
+  range: TimeRange;
+  onRange: (r: TimeRange) => void;
   planMode: PlanMode;
   demo: boolean;
   gatewayUrl: string; // the connected gateway base URL ("" if not connected)
@@ -258,6 +264,7 @@ function buildSlides(
   providers: ProviderResult[],
   local: LocalAgents | null,
   trace: TraceAnalysis | null,
+  selectedKey: KeyUsage | null,
   planMode: PlanMode,
   gatewayUrl: string,
   range: TimeRange,
@@ -308,15 +315,24 @@ function buildSlides(
   };
 
   // 2) PROVIDERS
-  const provs = providers
-    .filter((p) => p.ok)
-    .map((p) => ({ id: p.provider, label: p.label ?? p.provider, val: p.spendToday ?? p.creditsRemaining ?? 0, credit: p.spendToday == null && p.creditsRemaining != null }))
-    .sort((a, b) => b.val - a.val);
+  // When one API key is selected, the provider breakdown collapses to just that
+  // key's provider — the other providers' spend isn't attributable to this key.
+  const provs = selectedKey
+    ? [{ id: selectedKey.provider, label: selectedKey.name ?? selectedKey.keyId, val: selectedKey.cost, credit: false }]
+    : providers
+        .filter((p) => p.ok)
+        .map((p) => ({ id: p.provider, label: p.label ?? p.provider, val: p.spendToday ?? p.creditsRemaining ?? 0, credit: p.spendToday == null && p.creditsRemaining != null }))
+        .sort((a, b) => b.val - a.val);
+  // Per-key figures are windowed client-side from day-grain rows, so they honour
+  // the same Today/Week/Month range as everything else.
+  const scopeLabel = selectedKey
+    ? `${esc(selectedKey.name ?? selectedKey.keyId)} · ${rangeLabel}`
+    : rangeLabel;
   const pMax = Math.max(...provs.map((p) => p.val), 1);
   const providersHtml =
     provs.length === 0
-      ? `<div class="stitle">Providers <span class="sub">spend · ${rangeLabel}</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No providers connected — add one in settings</div>`
-      : `<div class="stitle">Providers <span class="sub">spend · ${rangeLabel}</span></div>` +
+      ? `<div class="stitle">Providers <span class="sub">spend · ${scopeLabel}</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No providers connected — add one in settings</div>`
+      : `<div class="stitle">Providers <span class="sub">spend · ${scopeLabel}</span></div>` +
         provs
           .slice(0, 5)
           .map((p) => {
@@ -328,7 +344,7 @@ function buildSlides(
               : p.val > 0 && p.val < 0.01
                 ? "&lt;$0.01"
                 : money(p.val).replace(/<[^>]+>/g, "");
-            return provRow(p.label, b.color, b.icon, (p.val / pMax) * 100, val, p.credit ? "credit balance" : `${rangeLabel}`);
+            return provRow(p.label, b.color, b.icon, (p.val / pMax) * 100, val, p.credit ? "credit balance" : scopeLabel);
           })
           .join("");
 
@@ -343,12 +359,18 @@ function buildSlides(
     if (cur) cur.cost += cost;
     else modelMap.set(key, { model, cost, source });
   };
-  // local agents (their by_model is lifetime; use it as-is)
-  for (const a of local?.agents ?? []) {
-    for (const m of a.by_model ?? []) addModel(m.model, m.cost, a.agent === "codex" ? "codex" : "claude-code");
+  if (selectedKey) {
+    // Scoped to one key: its own per-model split is the whole picture. Local
+    // agents and the gateway aren't attributable to a provider API key.
+    for (const m of selectedKey.byModel) addModel(m.model, m.cost, selectedKey.provider);
+  } else {
+    // local agents (their by_model is lifetime; use it as-is)
+    for (const a of local?.agents ?? []) {
+      for (const m of a.by_model ?? []) addModel(m.model, m.cost, a.agent === "codex" ? "codex" : "claude-code");
+    }
+    // gateway breakdown (windowed)
+    for (const b of poll.breakdown ?? []) addModel(b.model, b.cost, b.provider);
   }
-  // gateway breakdown (windowed)
-  for (const b of poll.breakdown ?? []) addModel(b.model, b.cost, b.provider);
 
   const models = [...modelMap.values()].sort((x, y) => y.cost - x.cost).slice(0, 5);
   const mMax = Math.max(...models.map((m) => m.cost), 1);
@@ -528,10 +550,9 @@ function buildSlides(
   return base;
 }
 
-export function Carousel({ poll, providers, local, trace, planMode, demo, gatewayUrl, dailyBudget, onOpenConfig, onOpenProviders, onOpenTrace, onHide }: CarouselProps) {
+export function Carousel({ poll, providers, local, trace, selectedKey, range, onRange, planMode, demo, gatewayUrl, dailyBudget, onOpenConfig, onOpenProviders, onOpenTrace, onHide }: CarouselProps) {
   const [idx, setIdx] = useState(0);
   const [paused, setPaused] = useState(false);
-  const [range, setRange] = useState<TimeRange>("today");
   const slideRef = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setInterval>>();
 
@@ -550,7 +571,7 @@ export function Carousel({ poll, providers, local, trace, planMode, demo, gatewa
   const alphaTarget = connected ? dashboardUrl(gatewayUrl) : MARKETING_URL;
   const footLabel = connected ? "your dashboard ↗" : "thealpha.ai ↗";
 
-  const slides = buildSlides(poll, providers, local, trace, planMode, gatewayUrl, range, dailyBudget);
+  const slides = buildSlides(poll, providers, local, trace, selectedKey, planMode, gatewayUrl, range, dailyBudget);
   const n = slides.length;
   const i = Math.min(idx, n - 1);
   const cur = slides[i];
@@ -616,7 +637,7 @@ export function Carousel({ poll, providers, local, trace, planMode, demo, gatewa
 
       <div className="range" onMouseDown={stop}>
         {(["today", "week", "month"] as TimeRange[]).map((r) => (
-          <button key={r} className={range === r ? "on" : ""} onClick={() => setRange(r)}>
+          <button key={r} className={range === r ? "on" : ""} onClick={() => onRange(r)}>
             {r === "today" ? "Today" : r === "week" ? "Week" : "Month"}
           </button>
         ))}
