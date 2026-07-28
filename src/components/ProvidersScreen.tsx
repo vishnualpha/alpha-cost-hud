@@ -3,12 +3,16 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import { getProviderKey, saveProviderKey, clearProviderKey } from "../config";
 import { CONNECTOR_LIST } from "../providers/connectors";
-import type { KeyUsage } from "../providers/types";
+import type { KeyUsage, KeyUsageResult } from "../providers/types";
 import alphaLogo from "../assets/alpha-logo.png";
 
 interface ProvidersScreenProps {
   onClose: () => void;
+  /** Range-scoped costs, shown against each row. */
   keys: KeyUsage[];
+  /** Every key seen in the fetched window — what's selectable. */
+  allKeys: KeyUsage[];
+  keyErrors: KeyUsageResult[];
   keysLoading: boolean;
   selectedKeyId: string | null;
   onSelectKey: (keyId: string | null) => void;
@@ -22,6 +26,8 @@ const keyMoney = (v: number) =>
 export function ProvidersScreen({
   onClose,
   keys,
+  allKeys,
+  keyErrors,
   keysLoading,
   selectedKeyId,
   onSelectKey,
@@ -96,11 +102,18 @@ export function ProvidersScreen({
           Track spend directly from a provider. Keys stay in your OS keychain and
           never leave your device.
         </p>
-        {(keys.length > 0 || keysLoading) && (
+        {(allKeys.length > 0 || keysLoading || keyErrors.length > 0) && (
           <>
             <div className="imp-head">
               Report on <span className="imp-sub">{rangeLabel}</span>
             </div>
+
+            {keyErrors.map((e) => (
+              <span className="hint err" key={e.provider}>
+                {e.provider}: {e.error}
+              </span>
+            ))}
+
             <div
               className={`keyrow${selectedKeyId === null ? " on" : ""}`}
               onClick={() => onSelectKey(null)}
@@ -108,27 +121,50 @@ export function ProvidersScreen({
               <span className="keyradio">{selectedKeyId === null ? "\u25c9" : "\u25cb"}</span>
               <span className="keyname">
                 All API keys
-                <small>{keys.length} key{keys.length === 1 ? "" : "s"} with usage</small>
+                <small>
+                  {allKeys.length} key{allKeys.length === 1 ? "" : "s"} seen in the last 30 days
+                </small>
               </span>
               <span className="keycost">{keyMoney(keys.reduce((a, k) => a + k.cost, 0))}</span>
             </div>
-            {keys.map((k) => (
-              <div
-                key={k.keyId}
-                className={`keyrow${selectedKeyId === k.keyId ? " on" : ""}`}
-                onClick={() => onSelectKey(k.keyId)}
-              >
-                <span className="keyradio">{selectedKeyId === k.keyId ? "\u25c9" : "\u25cb"}</span>
-                <span className="keyname">
-                  {k.name ?? k.keyId}
-                  <small>
-                    {k.provider} · {k.byModel[0]?.model ?? "—"}
-                    {k.fullyPriced ? "" : " · unpriced model"}
-                  </small>
-                </span>
-                <span className="keycost">{keyMoney(k.cost)}</span>
-              </div>
-            ))}
+
+            {allKeys.map((k) => {
+              // Cost for the ACTIVE range — zero when this key hasn't been used
+              // in it. The row still renders, so it stays selectable.
+              const inRange = keys.find((x) => x.keyId === k.keyId);
+              return (
+                <div
+                  key={k.keyId}
+                  className={`keyrow${selectedKeyId === k.keyId ? " on" : ""}`}
+                  onClick={() => onSelectKey(k.keyId)}
+                >
+                  <span className="keyradio">
+                    {selectedKeyId === k.keyId ? "\u25c9" : "\u25cb"}
+                  </span>
+                  <span className="keyname">
+                    {k.name ?? k.keyId}
+                    <small>
+                      {k.provider} · {k.byModel[0]?.model ?? "\u2014"}
+                      {inRange ? "" : ` \u00b7 no usage ${rangeLabel}`}
+                      {k.fullyPriced ? "" : " \u00b7 unpriced model"}
+                    </small>
+                  </span>
+                  <span className="keycost">{keyMoney(inRange?.cost ?? 0)}</span>
+                </div>
+              );
+            })}
+
+            {allKeys.length === 0 && !keysLoading && keyErrors.length === 0 && (
+              <p className="providers-note">
+                No per-key usage returned. This needs an <b>admin</b> key
+                (<code>sk-ant-admin…</code> / <code>sk-admin…</code>) — a normal key can make
+                calls but can&apos;t read usage. Data also lags live traffic by a few minutes.
+              </p>
+            )}
+            {keysLoading && allKeys.length === 0 && (
+              <p className="providers-note">Loading per-key usage…</p>
+            )}
+
             <p className="providers-note">
               Providers report <b>tokens</b> per key but not cost — no provider&apos;s cost
               endpoint can group by API key. These are computed from those tokens at

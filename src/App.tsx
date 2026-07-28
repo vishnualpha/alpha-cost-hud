@@ -68,7 +68,12 @@ export function App() {
   // Per-API-key rows are fetched once at day grain (widest window) and windowed
   // client-side, so the range toggle costs no network round trip.
   const keyUsage = useKeyUsage();
+  // Two aggregations, deliberately: `keys` is range-scoped for the HUD, while
+  // the PICKER lists every key seen in the fetched window. Scoping the picker to
+  // the range made it unusable — on "Today" a key with no usage yet simply had
+  // no row, so there was nothing to select.
   const keys = aggregateKeys(keyUsage.rows, range);
+  const allKeys = aggregateKeys(keyUsage.rows, "month");
 
   // In demo mode, feed the UI mock data. Otherwise show REAL data, falling back
   // to sample ONLY for the visual slides that would otherwise look empty
@@ -184,6 +189,8 @@ export function App() {
     return (
       <ProvidersScreen
         keys={keys}
+        allKeys={allKeys}
+        keyErrors={keyUsage.errors}
         rangeLabel={RANGE_LABEL[range]}
         keysLoading={keyUsage.loading}
         selectedKeyId={settings.selectedKeyId}
