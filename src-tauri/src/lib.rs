@@ -13,15 +13,21 @@ use tauri_nspanel::{
     tauri_panel, CollectionBehavior, PanelLevel, StyleMask, WebviewWindowExt,
 };
 
-// A real macOS NSPanel subclass. `can_become_key_window: false` means the panel
-// never takes key status, so clicking it can't pull focus. (If the HUD ever
-// needs text input, flip this to true — the nonactivating mask still keeps the
-// user's app frontmost.)
+// A real macOS NSPanel subclass.
+//
+// `can_become_key_window` MUST be true or the panel can never receive keyboard
+// input — the settings screen has an email/password form, and a window that
+// can't become key can't be typed into. This does not cost us the heads-up
+// behaviour: `becomes_key_only_if_needed` (below) means the panel takes key
+// status ONLY when you click something that actually wants the keyboard (a text
+// field), so dragging the HUD or clicking its buttons still steals nothing. And
+// a NONACTIVATING panel receives those keystrokes without activating our app,
+// so the user's editor stays frontmost either way.
 #[cfg(target_os = "macos")]
 tauri_panel! {
     panel!(HudPanel {
         config: {
-            can_become_key_window: false,
+            can_become_key_window: true,
             can_become_main_window: false,
             is_floating_panel: true,
             hides_on_deactivate: false

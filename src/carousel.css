@@ -4,6 +4,11 @@
   }
   *{box-sizing:border-box;margin:0;font-variant-numeric:tabular-nums;}
   html,body,#root{height:100%;background:transparent;color:var(--fg);margin:0;overflow:hidden;user-select:none;-webkit-user-select:none;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;}#root{border-radius:20px;overflow:hidden;}
+  /* The HUD is chrome, so text isn't selectable — but that `user-select:none`
+     is INHERITED by form controls, and in WKWebView an input that inherits it
+     gets no caret and can't be typed into. Exempt the controls. */
+  input,textarea,select{user-select:text;-webkit-user-select:text;cursor:text;}
+  select{cursor:pointer;}
 
   /* ---- bigger card ---- */
   /* Frosted glass: slightly translucent, but with a STRONG backdrop blur so
