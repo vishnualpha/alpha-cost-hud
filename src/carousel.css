@@ -83,13 +83,6 @@
     box-shadow:0 6px 20px rgba(230,180,80,.25);}
   .projnote{font-size:9px;color:var(--muted);text-align:center;margin-top:6px;opacity:.7;}
 
-  /* persistent alpha reference on every slide */
-  .alpha-foot{margin:0 16px 10px;padding:9px 12px;border-radius:10px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:11px;min-height:34px;background:rgba(230,180,80,.06);border:1px solid rgba(230,180,80,.16);transition:.18s;text-align:left;}
-  .alpha-foot:hover{background:rgba(230,180,80,.13);border-color:rgba(230,180,80,.28);}
-  .alpha-foot .amark{width:16px;height:16px;object-fit:contain;flex:none;-webkit-user-drag:none;}
-  .alpha-foot .atxt{flex:1;color:var(--fg);line-height:1.35;}
-  .alpha-foot .atxt b{color:var(--green);}
-  .alpha-foot .aarrow{color:var(--gold-bright);font-weight:700;flex:none;white-space:nowrap;}
 
 /* ---- config + providers screens (reuse mockup vars) ---- */
 .config { width:100vw; height:100vh; display:flex; flex-direction:column; background:linear-gradient(160deg,rgba(22,21,17,.99),rgba(14,13,11,1)); border:1px solid var(--border); border-radius:20px; color:var(--fg); overflow:hidden; }

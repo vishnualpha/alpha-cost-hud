@@ -85,7 +85,6 @@ const SPARK = [38, 30, 52, 44, 60, 48, 72, 55, 40, 66, 50, 78, 58, 46, 70, 62, 5
 interface Slide {
   name: string;
   list?: boolean;
-  alpha?: string;
   html: string;
 }
 
@@ -200,7 +199,6 @@ function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string, hasTrace:
     return {
       name: "Cost per task",
       list: true,
-      alpha: "Alpha prices <b>every agent's task</b> — not just your IDE",
       html:
         `<div class="stitle">Cost per task <span class="sub">sessions · ${rangeLabel}</span></div>` +
         `<div style="font-size:11px;color:var(--muted);padding:6px 0">No coding-agent sessions in this window.</div>` +
@@ -223,7 +221,6 @@ function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string, hasTrace:
   return {
     name: "Cost per task",
     list: true,
-    alpha: "Alpha prices <b>every agent's task</b> — not just your IDE",
     // The CTA sits directly under the metric tiles — the moment you've read what
     // a task costs is the moment "…and my other agents?" lands. The task list
     // goes last, so it's the part that scrolls when there's a lot of it.
@@ -245,7 +242,6 @@ function traceSlide(t: TraceAnalysis): Slide {
   return {
     name: "Trace",
     list: true,
-    alpha: "Alpha computes this <b>live</b> — no file to upload",
     html:
       `<div class="stitle">Cost per task <span class="sub">${esc(t.file)}</span></div>` +
       taskTiles(t.cost_per_task, t.cost_per_outcome, t.retries, t.retry_share) +
@@ -296,7 +292,6 @@ function buildSlides(
   // 1) HERO — money/toks seeded stable; count-up effect patches them live.
   const today: Slide = {
     name: `${range === "today" ? "Today" : range === "week" ? "This week" : "This month"} · all sources`,
-    alpha: "Cut this bill <b>24%</b> — same models, smarter routing",
     html: `
     <div class="top">
       <div class="ring"${ringStyle ? ` style="${ringStyle}"` : ""}>${gradeHtml}</div>
@@ -477,26 +472,8 @@ function buildSlides(
               return provRow(w.name, "#e6b450", w.name.slice(0, 2).toUpperCase(), (w.windowSpend / wlMax) * 100, `${dot}$${w.windowSpend.toFixed(2)}`, `${w.requests} req`);
             })
             .join("");
-    fleetSlide = { name: "Alpha fleet", list: true, alpha: "Every agent&apos;s traces captured — <b>evals, budgets, alerts</b>", html: fleetHtml };
+    fleetSlide = { name: "Alpha fleet", list: true, html: fleetHtml };
   }
-
-  // Footer messages. Asset-first: Alpha turns every request into a trace you
-  // OWN — the dataset that makes agents better; cost savings ride along as proof
-  // it's working. Connected = active/possessive framing; not = the pitch.
-  const msg = connected
-    ? {
-        today: "Every call is now a <b>trace you own</b> — cost down 24% too",
-        providers: "One key capturing <b>every provider call</b> as trace data",
-        models: "Your calls become <b>eval data</b> — routing keeps improving",
-        local: "Coding-agent traces captured — <b>fuel to fine-tune & replay</b>",
-      }
-    : {
-        today: "Turn this spend into <b>traces you own</b> — and cut cost 24%",
-        providers: "One key turns every call into a <b>trace you own</b>",
-        models: "Every call becomes <b>eval data</b> to route smarter over time",
-        local: "Capture coding-agent traces — <b>fine-tune, eval, replay</b>",
-      };
-  today.alpha = msg.today;
 
   // IMPROVE YOUR AGENT — actionable, not a vanity score. Two things you can act
   // on: recurring errors to fix at the root, and things you keep asking for that
@@ -520,7 +497,6 @@ function buildSlides(
     reliabilitySlide = {
       name: "Improve your agent",
       list: true,
-      alpha: "Alpha turns these into <b>evals & reusable skills</b>",
       html:
         (errors
           ? `<div class="imp-head">Errors your agent keeps hitting <span class="imp-sub">fix the cause</span></div>${errors}`
@@ -538,9 +514,9 @@ function buildSlides(
 
   const base: Slide[] = [
     today,
-    { name: "By provider", list: true, alpha: msg.providers, html: providersHtml },
-    { name: "Top models", list: true, alpha: msg.models, html: modelsHtml },
-    { name: "Local agents", list: true, alpha: msg.local, html: localHtml },
+    { name: "By provider", list: true, html: providersHtml },
+    { name: "Top models", list: true, html: modelsHtml },
+    { name: "Local agents", list: true, html: localHtml },
     costPerTaskSlide(stats, rangeLabel, !!trace),
   ];
   if (trace) base.push(traceSlide(trace));
@@ -569,7 +545,6 @@ export function Carousel({ poll, providers, local, trace, selectedKey, range, on
   const connected = !!gatewayUrl && !!poll.fleet && (poll.fleet.workloads.length > 0 || poll.fleet.totals.requests > 0);
   // Connected users go to their gateway's dashboard; prospects to the marketing site.
   const alphaTarget = connected ? dashboardUrl(gatewayUrl) : MARKETING_URL;
-  const footLabel = connected ? "your dashboard ↗" : "thealpha.ai ↗";
 
   const slides = buildSlides(poll, providers, local, trace, selectedKey, planMode, gatewayUrl, range, dailyBudget);
   const n = slides.length;
@@ -619,7 +594,15 @@ export function Carousel({ poll, providers, local, trace, selectedKey, range, on
     <div className="widget" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}>
       <div className="bar" onMouseDown={startDrag}>
         <span className="brand">
-          <img className="logo" src={alphaLogo} alt="Alpha" draggable={false} />
+          <img
+            className="logo"
+            src={alphaLogo}
+            alt="Alpha"
+            draggable={false}
+            style={{ cursor: "pointer" }}
+            title={connected ? "Open your dashboard" : "thealpha.ai"}
+            onClick={() => openUrl(alphaTarget).catch(() => {})}
+          />
           <span className="dot" /> <span>{cur.name}</span>
           {demo && (
             <span style={{ fontSize: 8, fontWeight: 800, letterSpacing: ".06em", color: "#0e0d0b", background: "var(--brand)", borderRadius: 3, padding: "1px 4px" }}>DEMO</span>
@@ -645,15 +628,6 @@ export function Carousel({ poll, providers, local, trace, selectedKey, range, on
 
       <div className="slides">
         <div className="slide" ref={slideRef} />
-      </div>
-
-      <div
-        className="alpha-foot"
-        style={{ visibility: cur.alpha ? "visible" : "hidden" }}
-        onClick={() => openUrl(alphaTarget).catch(() => {})}
-      >
-        <span className="atxt" dangerouslySetInnerHTML={{ __html: cur.alpha ?? "" }} />
-        <span className="aarrow">{footLabel}</span>
       </div>
 
       <div className="dots">
