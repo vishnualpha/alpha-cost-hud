@@ -3,7 +3,7 @@
 
 import type { Fleet, CostBreakdownRow, FleetSavings } from "./gateway";
 import type { PollState } from "./usePolling";
-import type { ProviderResult } from "./providers/types";
+import type { ProviderSpend } from "./providers";
 import type { LocalAgents, TaskCost } from "./localAgents";
 import { todayLocalISO } from "./localAgents";
 
@@ -91,20 +91,44 @@ export const MOCK_SAVINGS: FleetSavings = {
   complete: true,
 };
 
-// Direct-provider spend across Big-4 LLM, aggregators, and cloud-hosted. Mock
-// rows carry their own `label` (not tied to a real connector). Mixed states:
-// per-day spend, credit balances, and one error to show that path.
-export const MOCK_PROVIDERS: ProviderResult[] = [
-  { provider: "anthropic", label: "Anthropic", spendToday: 141.5, creditsRemaining: null, ok: true },
-  { provider: "openai", label: "OpenAI", spendToday: 74.42, creditsRemaining: null, ok: true },
-  { provider: "google-vertex", label: "Google Vertex", spendToday: 39.28, creditsRemaining: null, ok: true },
-  { provider: "mistral", label: "Mistral", spendToday: 9.9, creditsRemaining: null, ok: true },
-  { provider: "aws-bedrock", label: "AWS Bedrock", spendToday: 22.7, creditsRemaining: null, ok: true },
-  { provider: "azure-openai", label: "Azure OpenAI", spendToday: 18.05, creditsRemaining: null, ok: true },
-  { provider: "openrouter", label: "OpenRouter", spendToday: null, creditsRemaining: 342.18, ok: true },
-  { provider: "together", label: "Together AI", spendToday: null, creditsRemaining: 88.4, ok: true },
-  { provider: "fireworks", label: "Fireworks", spendToday: null, creditsRemaining: 41.2, ok: true },
-  { provider: "groq", label: "Groq", spendToday: null, creditsRemaining: 0, ok: false, error: "Unauthorized — key expired" },
+// Billed provider spend (admin-key slide). Dated relative to today so the range
+// toggle works in demo mode.
+function utcDaysAgo(n: number): string {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - n);
+  return d.toISOString().slice(0, 10);
+}
+const spendRows = (models: Array<[string, number, number]>) =>
+  [0, 1, 3, 6, 12, 20].flatMap((n, i) =>
+    models.map(([model, cost, tokens]) => ({
+      day: utcDaysAgo(n),
+      model: `sample: ${model}`,
+      cost: cost * (1 + i * 0.15),
+      tokens: Math.round(tokens * (1 + i * 0.15)),
+    })),
+  );
+export const MOCK_PROVIDER_SPEND: ProviderSpend[] = [
+  {
+    provider: "anthropic",
+    ok: true,
+    rows: spendRows([["claude-opus", 41.2, 2_900_000], ["claude-haiku", 6.35, 5_100_000]]),
+    creditsRemaining: null,
+    excludesToday: false,
+  },
+  {
+    provider: "openai",
+    ok: true,
+    rows: spendRows([["gpt-large", 18.9, 3_400_000], ["gpt-mini", 2.14, 6_800_000]]),
+    creditsRemaining: null,
+    excludesToday: false,
+  },
+  {
+    provider: "openrouter",
+    ok: true,
+    rows: spendRows([["open-weights-70b", 3.6, 9_200_000]]).filter((r) => r.day !== utcDaysAgo(0)),
+    creditsRemaining: 342.18,
+    excludesToday: true,
+  },
 ];
 
 export const MOCK_LOCAL: LocalAgents = {

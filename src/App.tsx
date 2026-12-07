@@ -8,6 +8,7 @@ import {
   saveApiKey,
   clearApiKey,
   toGatewayConfig,
+  getProviderKey,
   type Settings,
   type ObservabilityConfig,
 } from "./config";
@@ -21,7 +22,8 @@ import {
   fetchObservabilityAnalyses,
   type ObservabilityAnalysis,
 } from "./observability";
-import { MOCK_POLL, MOCK_LOCAL } from "./mockData";
+import { fetchProviderSpend, type ProviderId, type ProviderSpend } from "./providers";
+import { MOCK_POLL, MOCK_LOCAL, MOCK_PROVIDER_SPEND } from "./mockData";
 
 export function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -84,6 +86,42 @@ export function App() {
     };
   }, [JSON.stringify(connectedObs), range]);
 
+  // Billed provider spend (admin keys). Always the full 30 days at day grain,
+  // so the range toggle never refetches; these are org-wide reports, so poll
+  // slowly.
+  const [spend, setSpend] = useState<ProviderSpend[]>([]);
+  const providerIds = (settings?.providers ?? []).join(",");
+  useEffect(() => {
+    const ids = providerIds ? (providerIds.split(",") as ProviderId[]) : [];
+    if (ids.length === 0) {
+      setSpend([]);
+      return;
+    }
+    let cancelled = false;
+    const run = async () => {
+      if (document.hidden) return;
+      const out = await Promise.all(
+        ids.map(async (id): Promise<ProviderSpend> => {
+          const key = await getProviderKey(id).catch(() => null);
+          if (!key) {
+            return { provider: id, ok: false, error: "key missing from keychain", rows: [], creditsRemaining: null, excludesToday: false };
+          }
+          return fetchProviderSpend(id, key);
+        }),
+      );
+      if (!cancelled) setSpend(out);
+    };
+    run();
+    const t = setInterval(run, 5 * 60_000);
+    const onVisible = () => !document.hidden && run();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [providerIds]);
+
   const demo = settings?.demoMode ?? false;
   const poll = demo ? { ...MOCK_POLL, lastUpdated: Date.now() } : realPoll;
   const local = demo ? MOCK_LOCAL : realLocal.data;
@@ -132,6 +170,16 @@ export function App() {
     [settings],
   );
 
+  const setProviders = useCallback(
+    async (providers: string[]) => {
+      if (!settings) return;
+      const next = { ...settings, providers };
+      await saveSettings(next);
+      setSettings(next);
+    },
+    [settings],
+  );
+
   const setObservability = useCallback(
     async (tools: ObservabilityConfig[]) => {
       if (!settings) return;
@@ -166,6 +214,7 @@ export function App() {
         onSetPlan={setPlan}
         onSetBudget={setBudget}
         onSetObservability={setObservability}
+        onSetProviders={setProviders}
         onDisconnect={disconnect}
         onCancel={() => setShowConfig(false)}
       />
@@ -177,6 +226,7 @@ export function App() {
       poll={poll}
       local={local}
       observability={connectedObs.length > 0 ? obs : []}
+      providerSpend={demo ? MOCK_PROVIDER_SPEND : spend}
       range={range}
       onRange={setRange}
       planMode={settings.planMode}

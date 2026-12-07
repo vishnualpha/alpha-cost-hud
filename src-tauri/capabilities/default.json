@@ -20,7 +20,12 @@
       "identifier": "shell:allow-open",
       "allow": [
         { "url": "https://thealpha.ai/*" },
-        { "url": "https://app.thealpha.ai/*" }
+        { "url": "https://app.thealpha.ai/*" },
+        { "url": "https://platform.claude.com/*" },
+        { "url": "https://platform.openai.com/*" },
+        { "url": "https://openrouter.ai/*" },
+        { "url": "https://cloud.langfuse.com/*" },
+        { "url": "https://smith.langchain.com/*" }
       ]
     },
     {
@@ -31,7 +36,10 @@
         { "url": "http://127.0.0.1:*/*" },
         { "url": "https://api.openai.com/*" },
         { "url": "https://api.anthropic.com/*" },
-        { "url": "https://openrouter.ai/*" }
+        { "url": "https://openrouter.ai/*" },
+        { "url": "https://cloud.langfuse.com/*" },
+        { "url": "https://us.cloud.langfuse.com/*" },
+        { "url": "https://api.smith.langchain.com/*" }
       ]
     },
     "dialog:allow-open",

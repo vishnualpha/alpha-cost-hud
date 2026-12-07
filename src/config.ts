@@ -45,6 +45,11 @@ export interface Settings {
    * Stored as the provider's own key id (e.g. "apikey_…" / "key_…").
    */
   selectedKeyId: string | null;
+  /**
+   * Providers whose ADMIN key is saved (ids: anthropic | openai | openrouter).
+   * The key itself is in the keychain under `provider:<id>`.
+   */
+  providers: string[];
   windowSize: "24h" | "7d";
   /** Connected observability tools; the trace slide only exists if one is set. */
   observability: ObservabilityConfig[];
@@ -59,6 +64,7 @@ const DEFAULTS: Settings = {
   planMode: "subscription",
   dailyBudget: 0,
   selectedKeyId: null,
+  providers: [],
   windowSize: "24h",
   observability: [],
 };

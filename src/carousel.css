@@ -181,7 +181,8 @@
 .trace-file span { font-size:10px; color:var(--muted); line-height:1.35; }
 .trace-facts { display:flex; flex-direction:column; gap:3px; font-size:11px; color:var(--muted); line-height:1.4; }
 .trace-facts b { color:var(--fg); font-weight:700; }
-.trace-row { display:flex; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--border); }
+.obs-tools { flex-basis:100%; display:flex; flex-direction:column; gap:8px; }
+.trace-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--border); }
 .trace-row > span { flex:1; display:flex; flex-direction:column; gap:2px; font-size:11px; color:var(--fg); font-weight:600; }
 .trace-row small { font-size:10px; color:var(--muted); font-weight:400; line-height:1.35; }
 

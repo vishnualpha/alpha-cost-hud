@@ -6,7 +6,11 @@ import {
   getObservabilityKey,
   saveObservabilityKey,
   clearObservabilityKey,
+  getProviderKey,
+  saveProviderKey,
+  clearProviderKey,
 } from "../config";
+import { PROVIDERS, fetchProviderSpend, type ProviderInfo } from "../providers";
 import { login, fetchWorkspacesWithToken, mintKey, type Workspace } from "../gateway";
 import alphaLogo from "../assets/alpha-logo.png";
 
@@ -20,6 +24,7 @@ interface ConfigScreenProps {
   onSetPlan: (plan: Settings["planMode"]) => void;
   onSetBudget: (budget: number) => void;
   onSetObservability: (tools: ObservabilityConfig[]) => void;
+  onSetProviders: (ids: string[]) => void;
   onDisconnect: () => void;
   onCancel?: () => void;
 }
@@ -34,6 +39,7 @@ export function ConfigScreen({
   onSetPlan,
   onSetBudget,
   onSetObservability,
+  onSetProviders,
   onDisconnect,
   onCancel,
 }: ConfigScreenProps) {
@@ -152,6 +158,7 @@ export function ConfigScreen({
 
           <PlanRow settings={settings} onSetPlan={onSetPlan} />
           <BudgetRow settings={settings} onSetBudget={onSetBudget} />
+          <ProviderKeysRow settings={settings} onSetProviders={onSetProviders} />
           <ObservabilityRow settings={settings} onSetObservability={onSetObservability} />
           <DemoRow settings={settings} onToggleDemo={onToggleDemo} />
 
@@ -368,6 +375,114 @@ function ObservabilityRow({
                 />
               )}
               {errors[t.id] && <span className="hint err">{errors[t.id]}</span>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Admin keys for direct provider spend. A key is only kept if the provider's
+// cost API accepts it, so a wrong key type fails here instead of silently
+// showing an empty slide.
+function ProviderKeysRow({
+  settings,
+  onSetProviders,
+}: {
+  settings: Settings;
+  onSetProviders: (ids: string[]) => void;
+}) {
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const saved = settings.providers ?? [];
+
+  const setError = (id: string, msg: string) => setErrors((e) => ({ ...e, [id]: msg }));
+
+  const save = async (p: ProviderInfo) => {
+    const key = (drafts[p.id] ?? "").trim();
+    if (!key || busy) return;
+    if (!key.startsWith(p.keyPrefix)) {
+      setError(p.id, p.wrongKey);
+      return;
+    }
+    setBusy(p.id);
+    setError(p.id, "");
+    try {
+      const check = await fetchProviderSpend(p.id, key);
+      if (!check.ok) throw new Error(check.error ?? "the provider rejected the key");
+      await saveProviderKey(p.id, key);
+      if ((await getProviderKey(p.id)) !== key) throw new Error("key did not persist to keychain");
+      onSetProviders([...saved.filter((id) => id !== p.id), p.id]);
+      setDrafts((d) => ({ ...d, [p.id]: "" }));
+    } catch (err) {
+      setError(p.id, err instanceof Error ? err.message : "failed to save key");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const remove = async (p: ProviderInfo) => {
+    await clearProviderKey(p.id).catch(() => {});
+    onSetProviders(saved.filter((id) => id !== p.id));
+    setError(p.id, "");
+  };
+
+  return (
+    <div className="trace-row">
+      <span>
+        <b>Provider API spend</b>
+        <small>
+          Add an admin key and the HUD shows what each provider billed you, by model.
+          Keys stay in your OS keychain.
+        </small>
+      </span>
+      <div className="obs-tools">
+        {PROVIDERS.map((p) => {
+          const on = saved.includes(p.id);
+          return (
+            <div key={p.id} className="provider-item">
+              <div className="provider-head">
+                <span className="provider-name">{p.label}</span>
+                {on ? (
+                  <span className="provider-connected">● connected</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="provider-getkey"
+                    onClick={() => openUrl(p.keyUrl).catch(() => {})}
+                  >
+                    get key ↗
+                  </button>
+                )}
+              </div>
+              {on ? (
+                <div className="provider-row">
+                  <span className="provider-masked">admin key saved</span>
+                  <button type="button" className="btn ghost small" onClick={() => remove(p)}>
+                    Remove
+                  </button>
+                </div>
+              ) : (
+                <div className="provider-row">
+                  <input
+                    type="password"
+                    placeholder={p.keyHint}
+                    value={drafts[p.id] ?? ""}
+                    onChange={(e) => setDrafts((d) => ({ ...d, [p.id]: e.target.value }))}
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={!(drafts[p.id] ?? "").trim() || busy !== null}
+                    onClick={() => save(p)}
+                  >
+                    {busy === p.id ? "Checking…" : "Save"}
+                  </button>
+                </div>
+              )}
+              {errors[p.id] && <span className="hint err">{errors[p.id]}</span>}
             </div>
           );
         })}

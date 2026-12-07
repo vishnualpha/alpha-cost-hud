@@ -14,6 +14,7 @@ import {
   tasksInRange,
 } from "../localAgents";
 import type { ObservabilityAnalysis } from "../observability";
+import { providerInfo, providerWindow, type ProviderSpend } from "../providers";
 import { useCountUp } from "../useCountUp";
 import alphaLogo from "../assets/alpha-logo.png";
 import "../carousel.css";
@@ -88,6 +89,8 @@ interface CarouselProps {
   local: LocalAgents | null;
   /** Cost-per-task-type analyses; non-empty ONLY when a tool is connected. */
   observability: Array<ObservabilityAnalysis | { tool: string; error: string }>;
+  /** Billed spend per provider; empty unless an admin key is saved. */
+  providerSpend: ProviderSpend[];
   range: TimeRange;
   onRange: (r: TimeRange) => void;
   planMode: PlanMode;
@@ -200,10 +203,63 @@ function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string): Slide {
   };
 }
 
+// PROVIDER API SPEND — exists only when an admin key is saved in Settings.
+// Dollars are what the provider billed (its own cost API), split by model and
+// windowed like every other slide (provider days are UTC).
+function providerSpendSlide(spend: ProviderSpend[], range: TimeRange, rangeLabel: string): Slide | null {
+  if (spend.length === 0) return null;
+  const label = (id: string) => providerInfo(id)?.label ?? id;
+  const wins = spend.filter((p) => p.ok).map((p) => providerWindow(p, range));
+  const models = wins.flatMap((w) => w.models).filter((m) => m.cost > 0).sort((a, b) => b.cost - a.cost);
+  const total = wins.reduce((s, w) => s + w.cost, 0);
+  const max = Math.max(...models.map((m) => m.cost), 0.0001);
+
+  const errors = spend
+    .filter((p) => !p.ok)
+    .map((p) => `<div style="font-size:11px;color:var(--red);padding:4px 0">${esc(label(p.provider))}: ${esc(p.error ?? "failed")}</div>`)
+    .join("");
+  const rows = models
+    .slice(0, 5)
+    .map((m) => {
+      const b = brand(m.provider);
+      const sub = label(m.provider) + (m.tokens > 0 ? ` · ${tk(m.tokens)} tok` : "");
+      return provRow(esc(m.model), b.color, b.icon, (m.cost / max) * 100, usd(m.cost), esc(sub));
+    })
+    .join("");
+  const empty =
+    models.length === 0 && wins.length > 0
+      ? `<div style="font-size:11px;color:var(--muted);padding:6px 0">No billed usage ${rangeLabel}</div>`
+      : "";
+
+  const parts = wins.map((w) => `${esc(label(w.provider))} ${usd(w.cost)}`);
+  const credits = spend
+    .filter((p) => p.ok && p.creditsRemaining != null)
+    .map((p) => `${esc(label(p.provider))} credits left ${usd(p.creditsRemaining ?? 0)}`);
+  const lagging = spend.filter((p) => p.ok && p.excludesToday).map((p) => label(p.provider));
+  const foot = [
+    parts.length > 1 ? parts.join(" · ") : "",
+    ...credits,
+    lagging.length ? `${esc(lagging.join(", "))} reports up to yesterday` : "",
+    models.length > 5 ? `+${models.length - 5} more models` : "",
+  ].filter(Boolean);
+
+  return {
+    name: "API spend",
+    list: true,
+    html:
+      `<div class="stitle">Provider API spend <span class="sub">${usd(total)} billed · ${rangeLabel}</span></div>` +
+      rows +
+      empty +
+      errors +
+      (foot.length ? `<div class="projnote">${foot.join(" · ")}</div>` : ""),
+  };
+}
+
 function buildSlides(
   poll: PollState,
   local: LocalAgents | null,
   observability: Array<ObservabilityAnalysis | { tool: string; error: string }>,
+  providerSpend: ProviderSpend[],
   planMode: PlanMode,
   gatewayUrl: string,
   range: TimeRange,
@@ -430,6 +486,8 @@ function buildSlides(
     { name: "Agents", list: true, html: localHtml },
     costPerTaskSlide(stats, rangeLabel),
   ];
+  const apiSpend = providerSpendSlide(providerSpend, range, rangeLabel);
+  if (apiSpend) base.push(apiSpend);
   obsSlides = obsSlides.slice(0, 2); // one slide per connected tool, capped
   base.push(...obsSlides);
   if (reliabilitySlide) base.push(reliabilitySlide);
@@ -438,7 +496,7 @@ function buildSlides(
   return base;
 }
 
-export function Carousel({ poll, local, observability, range, onRange, planMode, demo, gatewayUrl, onOpenConfig, onHide }: CarouselProps) {
+export function Carousel({ poll, local, observability, providerSpend, range, onRange, planMode, demo, gatewayUrl, onOpenConfig, onHide }: CarouselProps) {
   const [idx, setIdx] = useState(0);
   const [paused, setPaused] = useState(false);
   const slideRef = useRef<HTMLDivElement>(null);
@@ -455,7 +513,7 @@ export function Carousel({ poll, local, observability, range, onRange, planMode,
   // Connected users go to their gateway's dashboard; prospects to the marketing site.
   const alphaTarget = connected ? dashboardUrl(gatewayUrl) : MARKETING_URL;
 
-  const slides = buildSlides(poll, local, observability, planMode, gatewayUrl, range);
+  const slides = buildSlides(poll, local, observability, providerSpend, planMode, gatewayUrl, range);
   const n = slides.length;
   const i = Math.min(idx, n - 1);
   const cur = slides[i];
