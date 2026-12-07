@@ -1,6 +1,12 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Settings } from "../config";
+import { open as openUrl } from "@tauri-apps/plugin-shell";
+import type { Settings, ObservabilityConfig } from "../config";
+import {
+  getObservabilityKey,
+  saveObservabilityKey,
+  clearObservabilityKey,
+} from "../config";
 import { login, fetchWorkspacesWithToken, mintKey, type Workspace } from "../gateway";
 import alphaLogo from "../assets/alpha-logo.png";
 
@@ -13,7 +19,7 @@ interface ConfigScreenProps {
   onToggleDemo: (on: boolean) => void;
   onSetPlan: (plan: Settings["planMode"]) => void;
   onSetBudget: (budget: number) => void;
-  onOpenTrace: () => void;
+  onSetObservability: (tools: ObservabilityConfig[]) => void;
   onDisconnect: () => void;
   onCancel?: () => void;
 }
@@ -27,7 +33,7 @@ export function ConfigScreen({
   onToggleDemo,
   onSetPlan,
   onSetBudget,
-  onOpenTrace,
+  onSetObservability,
   onDisconnect,
   onCancel,
 }: ConfigScreenProps) {
@@ -146,7 +152,7 @@ export function ConfigScreen({
 
           <PlanRow settings={settings} onSetPlan={onSetPlan} />
           <BudgetRow settings={settings} onSetBudget={onSetBudget} />
-          <TraceRow onOpenTrace={onOpenTrace} />
+          <ObservabilityRow settings={settings} onSetObservability={onSetObservability} />
           <DemoRow settings={settings} onToggleDemo={onToggleDemo} />
 
           <div className="config-actions">
@@ -235,6 +241,141 @@ function PlanRow({
   );
 }
 
+// Supported observability tools. Cost per task type is read from the connected
+// tool's trace API — no trace files are uploaded, ever.
+const OBS_TOOLS: Array<{ id: string; label: string; keyHint: string; url: string; needsUrl: boolean }> = [
+  {
+    id: "langfuse",
+    label: "Langfuse",
+    keyHint: "Public + secret key — pk-lf-… sk-lf-… (paste both)",
+    url: "https://cloud.langfuse.com",
+    needsUrl: true,
+  },
+  {
+    id: "langsmith",
+    label: "LangSmith",
+    keyHint: "API key — lsv2_pt_…",
+    url: "https://smith.langchain.com/settings",
+    needsUrl: false,
+  },
+];
+
+function ObservabilityRow({
+  settings,
+  onSetObservability,
+}: {
+  settings: Settings;
+  onSetObservability: (tools: ObservabilityConfig[]) => void;
+}) {
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+
+  // Nothing to preload — presence is expressed by settings.observability itself.
+  useEffect(() => {}, []);
+
+  const save = async (t: (typeof OBS_TOOLS)[number], key: string, label: string, fallbackUrl: string) => {
+    const url = urlDrafts[t.id] ?? fallbackUrl;
+    const trimmed = key.trim();
+    if (!trimmed) return;
+    try {
+      await saveObservabilityKey(t.id, trimmed);
+      const readBack = await getObservabilityKey(t.id);
+      if (readBack !== trimmed) throw new Error("key did not persist to keychain");
+      const next = (settings.observability ?? []).filter((o) => o.id !== t.id);
+      next.push({
+        id: t.id,
+        baseUrl: t.needsUrl ? url.trim().replace(/\/+$/, "") : "",
+        label: label.trim() || t.label,
+        connected: true,
+      });
+      onSetObservability(next);
+      setDrafts((d) => ({ ...d, [t.id]: "" }));
+      setErrors((e) => ({ ...e, [t.id]: "" }));
+    } catch (err) {
+      setErrors((e) => ({
+        ...e,
+        [t.id]: err instanceof Error ? err.message : "failed to save key",
+      }));
+    }
+  };
+
+  const remove = async (t: (typeof OBS_TOOLS)[number]) => {
+    await clearObservabilityKey(t.id).catch(() => {});
+    onSetObservability((settings.observability ?? []).filter((o) => o.id !== t.id));
+    setErrors((e) => ({ ...e, [t.id]: "" }));
+  };
+
+  return (
+    <div className="trace-row">
+      <span>
+        <b>Cost per task type</b>
+        <small>
+          Connect an observability tool (LangSmith, Langfuse) and the HUD shows cost per
+          task type from its traces — nothing is uploaded.
+        </small>
+      </span>
+      <div className="obs-tools">
+        {OBS_TOOLS.map((t) => {
+          const cfg = (settings.observability ?? []).find((o) => o.id === t.id);
+          return (
+            <div key={t.id} className="provider-item">
+              <div className="provider-head">
+                <span className="provider-name">{t.label}</span>
+                {cfg?.connected ? (
+                  <span className="provider-connected">● connected</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="provider-getkey"
+                    onClick={() => openUrl(t.url).catch(() => {})}
+                  >
+                    get key ↗
+                  </button>
+                )}
+              </div>
+              {cfg?.connected ? (
+                <div className="provider-row">
+                  <span className="provider-masked">connected · {cfg.label}</span>
+                  <button type="button" className="btn ghost small" onClick={() => remove(t)}>
+                    Remove
+                  </button>
+                </div>
+              ) : (
+                <div className="provider-row">
+                  <input
+                    type="password"
+                    placeholder={t.keyHint}
+                    value={drafts[t.id] ?? ""}
+                    onChange={(e) => setDrafts((d) => ({ ...d, [t.id]: e.target.value }))}
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={!(drafts[t.id] ?? "").trim()}
+                    onClick={() => save(t, drafts[t.id] ?? "", t.label, t.url)}
+                  >
+                    Save
+                  </button>
+                </div>
+              )}
+              {t.needsUrl && !cfg?.connected && (
+                <input
+                  type="url"
+                  placeholder="Langfuse URL — https://cloud.langfuse.com (or self-host)"
+                  value={urlDrafts[t.id] ?? "https://cloud.langfuse.com"}
+                  onChange={(e) => setUrlDrafts((d) => ({ ...d, [t.id]: e.target.value }))}
+                />
+              )}
+              {errors[t.id] && <span className="hint err">{errors[t.id]}</span>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function DemoRow({
   settings,
   onToggleDemo,
@@ -250,24 +391,5 @@ function DemoRow({
         <span className="hint">Show sample data — no account needed</span>
       </span>
     </label>
-  );
-}
-
-// Coding IDEs give us cost per task for free (a session IS a task). For any
-// other agent or workflow, point us at its trace and we compute the same thing.
-function TraceRow({ onOpenTrace }: { onOpenTrace: () => void }) {
-  return (
-    <div className="trace-row">
-      <span>
-        <b>Cost per task</b>
-        <small>
-          Your coding sessions are priced automatically. For any other agent or
-          workflow, analyze its trace.
-        </small>
-      </span>
-      <button type="button" className="btn small" onClick={onOpenTrace}>
-        Analyze a trace
-      </button>
-    </div>
   );
 }

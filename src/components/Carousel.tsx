@@ -3,19 +3,17 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openUrl } from "@tauri-apps/plugin-shell";
 import type { PollState } from "../usePolling";
-import type { ProviderResult } from "../providers/types";
 import type { LocalAgents, PlanMode, TimeRange, TaskStats } from "../localAgents";
 import {
   agentWindow,
-  budgetStatus,
   grade,
   mergedReliability,
+  modelsInRange,
   RANGE_LABEL,
   taskStats,
   tasksInRange,
 } from "../localAgents";
-import type { TraceAnalysis } from "../trace";
-import type { KeyUsage } from "../providers/types";
+import type { ObservabilityAnalysis } from "../observability";
 import { useCountUp } from "../useCountUp";
 import alphaLogo from "../assets/alpha-logo.png";
 import "../carousel.css";
@@ -79,9 +77,6 @@ function localAgentsNote(plan: PlanMode): string {
     : "API-equivalent value · what this usage would cost at API rates";
 }
 
-// Stable sparkline (mockup used random; fixed here so it doesn't jump).
-const SPARK = [38, 30, 52, 44, 60, 48, 72, 55, 40, 66, 50, 78, 58, 46, 70, 62, 54, 82, 68, 48, 60, 74, 56, 44, 66, 52, 76, 60, 50, 64];
-
 interface Slide {
   name: string;
   list?: boolean;
@@ -90,21 +85,15 @@ interface Slide {
 
 interface CarouselProps {
   poll: PollState;
-  providers: ProviderResult[];
   local: LocalAgents | null;
-  trace: TraceAnalysis | null;
-  /** The API key the HUD is scoped to, or null for all keys. */
-  selectedKey: KeyUsage | null;
-  /** Owned by App: the providers screen scopes its key list by the same range. */
+  /** Cost-per-task-type analyses; non-empty ONLY when a tool is connected. */
+  observability: Array<ObservabilityAnalysis | { tool: string; error: string }>;
   range: TimeRange;
   onRange: (r: TimeRange) => void;
   planMode: PlanMode;
   demo: boolean;
   gatewayUrl: string; // the connected gateway base URL ("" if not connected)
-  dailyBudget: number; // 0 = not set
   onOpenConfig: () => void;
-  onOpenProviders: () => void;
-  onOpenTrace: () => void;
   onHide: () => void;
 }
 
@@ -122,26 +111,6 @@ function dashboardUrl(gatewayUrl: string): string {
   } catch {
     return MARKETING_URL;
   }
-}
-
-// The hero's budget line. Real: computed from actual daily spend vs. the user's
-// budget. No budget set → invite them to set one (never fake a streak).
-function streakLine(local: LocalAgents | null, dailyBudget: number): string {
-  const agents = (local?.agents ?? []).filter((a) => a.available);
-  const todayISO = new Date().toISOString().slice(0, 10);
-  const b = budgetStatus(agents, dailyBudget, todayISO);
-
-  if (b.unset) {
-    return `<span style="opacity:.75">Set a daily budget in ⚙ to track streaks</span>`;
-  }
-  if (b.overToday) {
-    return `<span style="color:var(--red)">● Over budget today</span> — $${b.todaySpend.toFixed(2)} of $${dailyBudget}`;
-  }
-  const left = Math.max(0, dailyBudget - b.todaySpend);
-  if (b.streak > 0) {
-    return `🔥 ${b.streak}-day under-budget streak <span style="opacity:.7">· $${left.toFixed(2)} left today</span>`;
-  }
-  return `<span style="color:var(--green)">● On track</span> <span style="opacity:.7">· $${left.toFixed(2)} left today</span>`;
 }
 
 // Plain-dollar money for the compact tiles (money() emits markup for the hero).
@@ -190,19 +159,14 @@ function taskRow(title: string, completed: boolean, retries: number, cost: numbe
 
 // COST PER TASK — for a coding IDE, one task = one session. The headline isn't
 // total spend, it's what a unit of work costs and how much of that was rework.
-function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string, hasTrace: boolean): Slide {
-  const cta = hasTrace
-    ? ""
-    : `<div class="cta-slim" id="opentrace">Not a coding IDE? Analyze an agent trace →</div>`;
-
+function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string): Slide {
   if (!stats) {
     return {
       name: "Cost per task",
       list: true,
       html:
         `<div class="stitle">Cost per task <span class="sub">sessions · ${rangeLabel}</span></div>` +
-        `<div style="font-size:11px;color:var(--muted);padding:6px 0">No coding-agent sessions in this window.</div>` +
-        `<div class="cta-slim" id="opentrace">Analyze an agent trace instead →</div>`,
+        `<div style="font-size:11px;color:var(--muted);padding:6px 0">No coding-agent sessions in this window.</div>`,
     };
   }
 
@@ -227,7 +191,6 @@ function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string, hasTrace:
     html:
       `<div class="stitle">Cost per task <span class="sub">sessions · ${rangeLabel}</span></div>` +
       taskTiles(stats.costPerTask, stats.costPerOutcome, stats.retries, stats.retryShare) +
-      cta +
       `<div class="imp-foot tight">${plural(stats.tasks, "task")} · ${stats.completed} landed${compare}</div>` +
       `<div class="imp-head" style="margin-top:10px">Priciest tasks <span class="imp-sub">retries ×</span></div>` +
       stats.top
@@ -237,169 +200,87 @@ function costPerTaskSlide(stats: TaskStats | null, rangeLabel: string, hasTrace:
   };
 }
 
-// UPLOADED TRACE — the same three questions for an agent that isn't a coding IDE.
-function traceSlide(t: TraceAnalysis): Slide {
-  return {
-    name: "Trace",
-    list: true,
-    html:
-      `<div class="stitle">Cost per task <span class="sub">${esc(t.file)}</span></div>` +
-      taskTiles(t.cost_per_task, t.cost_per_outcome, t.retries, t.retry_share) +
-      `<div class="cta-slim" id="opentrace">Analyze another trace →</div>` +
-      `<div class="imp-foot tight">${plural(t.task_count, "task")} · ${t.completed.toLocaleString()} completed · retries cost <b style="color:var(--red)">${usd(t.retry_cost)}</b></div>` +
-      `<div class="imp-head" style="margin-top:10px">Most expensive <span class="imp-sub">retries ×</span></div>` +
-      t.tasks
-        .slice(0, 3)
-        .map((x) => taskRow(x.name === x.id ? x.id : `${x.name} · ${x.id}`, x.completed, x.retries, x.cost))
-        .join(""),
-  };
-}
-
 function buildSlides(
   poll: PollState,
-  providers: ProviderResult[],
   local: LocalAgents | null,
-  trace: TraceAnalysis | null,
-  selectedKey: KeyUsage | null,
+  observability: Array<ObservabilityAnalysis | { tool: string; error: string }>,
   planMode: PlanMode,
   gatewayUrl: string,
   range: TimeRange,
-  dailyBudget: number,
 ): Slide[] {
   const rangeLabel = RANGE_LABEL[range]; // "today" | "this week" | "this month"
   // ----- derived numbers (windowed) -----
-  const providerSpend = providers.filter((p) => p.ok && p.spendToday != null).reduce((s, p) => s + (p.spendToday ?? 0), 0);
-  const gatewaySpend = poll.fleet?.totals.spend ?? 0;
-  const localWin = (local?.agents ?? []).map((a) => agentWindow(a, range));
-  const localCost = localWin.reduce((s, w) => s + w.cost, 0);
+  // The hero reports LOCAL CODING AGENTS ONLY (Claude Code, Codex, Cursor,
+  // VS Code Copilot, OpenCode) — usage read from disk, zero setup.
+  const localAgentsList = local?.agents ?? [];
+  const localWin = localAgentsList.map((a) => agentWindow(a, range));
+  const spendRaw = localWin.reduce((s, w) => s + w.cost, 0);
   const localTokRaw = localWin.reduce((s, w) => s + w.tokens, 0);
-  const spendRaw = providerSpend + gatewaySpend + localCost;
-  // The hero HTML uses STABLE values (not the animated count-up) so cur.html
-  // doesn't change every frame — the patch effect handles live animation. But
-  // savings/other slides need the real total, so `spend` = stable total here.
-  const spend = spendRaw;
 
-  // Real reliability grade (from skillops-style retry analysis of local agents).
+  // Reliability insights (agent-improvement slide) — computed but NOT shown on
+  // the hero anymore; the hero is one number.
   const rel = mergedReliability(local);
   const g = rel ? grade(rel.score) : null;
-  const ringStyle = g
-    ? `background:conic-gradient(${g.color} 0 ${g.turn}turn, rgba(255,255,255,.08) ${g.turn}turn 1turn)`
-    : "";
-  const gradeHtml = g
-    ? `<span class="grade" style="color:${g.color}">${g.letter}</span>`
-    : `<span class="grade" style="color:var(--muted);font-size:20px">—</span>`;
 
-  // 1) HERO — money/toks seeded stable; count-up effect patches them live.
+  // 1) HERO — one number. The dollar amount is the API token-equivalent value
+  // of every coding agent's usage in the window, with the token total under it.
+  // No ring, no sparkline, no ranking — the number is the story.
   const today: Slide = {
-    name: `${range === "today" ? "Today" : range === "week" ? "This week" : "This month"} · all sources`,
+    name: `${range === "today" ? "Today" : range === "week" ? "This week" : "This month"} · coding agents`,
     html: `
-    <div class="top">
-      <div class="ring"${ringStyle ? ` style="${ringStyle}"` : ""}>${gradeHtml}</div>
-      <div>
-        <div class="money">${money(spendRaw)}</div>
-        <div class="toks">${tk(localTokRaw)} tokens <span>${rangeLabel}</span></div>
-        <div class="streak">${streakLine(local, dailyBudget)}</div>
-      </div>
-    </div>
-    <div class="spark">${SPARK.map((h, k) => {
-      const delay = (k * 0.02).toFixed(2);
-      // last 3 bars keep a gentle live pulse after growing in
-      const pulse = k >= SPARK.length - 3 ? `,sparkpulse 1.8s ${(0.6 + k * 0.02).toFixed(2)}s infinite` : "";
-      return `<i style="height:${h}%;animation:sparkgrow .6s ${delay}s ease backwards${pulse}"></i>`;
-    }).join("")}</div>`,
+    <div class="hero-solo">
+      <div class="money">${money(spendRaw)}</div>
+      <div class="toks">${tk(localTokRaw)} tokens <span>${rangeLabel}</span></div>
+      <div class="hero-note">API token-equivalent amount — what this coding-agent
+        usage (Claude Code, Codex, Cursor, Copilot, OpenCode) would cost at API rates</div>
+    </div>`,
   };
 
-  // 2) PROVIDERS
-  // When one API key is selected, the provider breakdown collapses to just that
-  // key's provider — the other providers' spend isn't attributable to this key.
-  const provs = selectedKey
-    ? [{ id: selectedKey.provider, label: selectedKey.name ?? selectedKey.keyId, val: selectedKey.cost, credit: false }]
-    : providers
-        .filter((p) => p.ok)
-        .map((p) => ({ id: p.provider, label: p.label ?? p.provider, val: p.spendToday ?? p.creditsRemaining ?? 0, credit: p.spendToday == null && p.creditsRemaining != null }))
-        .sort((a, b) => b.val - a.val);
-  // Per-key figures are windowed client-side from day-grain rows, so they honour
-  // the same Today/Week/Month range as everything else.
-  const scopeLabel = selectedKey
-    ? `${esc(selectedKey.name ?? selectedKey.keyId)} · ${rangeLabel}`
-    : rangeLabel;
-  const pMax = Math.max(...provs.map((p) => p.val), 1);
-  const providersHtml =
-    provs.length === 0
-      ? `<div class="stitle">Providers <span class="sub">spend · ${scopeLabel}</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No providers connected — add one in settings</div>`
-      : `<div class="stitle">Providers <span class="sub">spend · ${scopeLabel}</span></div>` +
-        provs
-          .slice(0, 5)
-          .map((p) => {
-            const b = brand(p.id);
-            // Tiny-but-real spend (e.g. $0.007) must not read as "$0" — show
-            // "<$0.01" so it's clear the provider IS connected, just low.
-            const val = p.credit
-              ? `$${Math.round(p.val)} left`
-              : p.val > 0 && p.val < 0.01
-                ? "&lt;$0.01"
-                : money(p.val).replace(/<[^>]+>/g, "");
-            return provRow(p.label, b.color, b.icon, (p.val / pMax) * 100, val, p.credit ? "credit balance" : scopeLabel);
-          })
-          .join("");
-
-  // 3) TOP MODELS — aggregated across ALL sources: local coding agents
-  // (Claude Code/Codex by_model), the Alpha gateway breakdown, and any provider
-  // per-model data. Merged by model name so the same model from two sources sums.
-  const modelMap = new Map<string, { model: string; cost: number; source: string }>();
-  const addModel = (model: string, cost: number, source: string) => {
-    if (!model || cost <= 0) return;
-    const key = model.toLowerCase();
-    const cur = modelMap.get(key);
-    if (cur) cur.cost += cost;
-    else modelMap.set(key, { model, cost, source });
-  };
-  if (selectedKey) {
-    // Scoped to one key: its own per-model split is the whole picture. Local
-    // agents and the gateway aren't attributable to a provider API key.
-    for (const m of selectedKey.byModel) addModel(m.model, m.cost, selectedKey.provider);
-  } else {
-    // local agents (their by_model is lifetime; use it as-is)
-    for (const a of local?.agents ?? []) {
-      for (const m of a.by_model ?? []) addModel(m.model, m.cost, a.agent === "codex" ? "codex" : "claude-code");
-    }
-    // gateway breakdown (windowed)
-    for (const b of poll.breakdown ?? []) addModel(b.model, b.cost, b.provider);
-  }
-
-  const models = [...modelMap.values()].sort((x, y) => y.cost - x.cost).slice(0, 5);
-  const mMax = Math.max(...models.map((m) => m.cost), 1);
-  const srcColor = (s: string) =>
-    s === "claude-code" || s === "anthropic" ? "#d0782f" : s === "codex" || s === "openai" ? "#10a37f" : brand(s).color;
+  // 2) MODELS — a strict drill-down of slide 1: the same coding agents, the
+  // same window, split by model. Windowed off the (day, model) grain so the
+  // rows always sum to the hero's dollar figure.
+  const winModels = modelsInRange(localAgentsList, range).slice(0, 6);
+  const mMax = Math.max(...winModels.map((m) => m.cost), 1);
+  const agentColor = (a: string) =>
+    a === "claude-code" ? "#d0782f" : a === "codex" ? "#10a37f" : a === "cursor" ? "#5b6ee1" : a === "opencode" ? "#8b5cf6" : brand(a).color;
   const modelsHtml =
-    models.length === 0
-      ? `<div class="stitle">Top models <span class="sub">by cost</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No model usage found yet</div>`
-      : `<div class="stitle">Top models <span class="sub">across all sources</span></div>` +
-        models
+    winModels.length === 0
+      ? `<div class="stitle">By model <span class="sub">coding agents · ${rangeLabel}</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No model usage found in this window</div>`
+      : `<div class="stitle">By model <span class="sub">coding agents · ${rangeLabel}</span></div>` +
+        winModels
           .map((m) => {
             const val = m.cost < 0.01 ? "&lt;$0.01" : `$${m.cost >= 100 ? Math.round(m.cost) : m.cost.toFixed(2)}`;
-            return provRow(m.model, srcColor(m.source), "◆", (m.cost / mMax) * 100, val, m.source);
+            return provRow(m.model, agentColor(m.agent), "◆", (m.cost / mMax) * 100, val, `${tk(m.tokens)} tok`);
           })
           .join("");
 
-  // 4) LOCAL AGENTS
+  // 3) LOCAL AGENTS — every coding agent read from disk. Copilot is listed
+  // when installed (its tokens aren't persisted locally, so it shows honestly
+  // as uncounted rather than silently missing).
   const agents = (local?.agents ?? []).filter((a) => a.available);
   const kind = planMode === "api" ? "spent" : "value";
+  const AGENT_META: Record<string, { name: string; ico: string }> = {
+    "claude-code": { name: "Claude Code", ico: `<div class="ico" style="background:linear-gradient(135deg,#f2c771,#e6b450);color:#0e0d0b">CC</div>` },
+    codex: { name: "Codex", ico: `<div class="ico" style="background:linear-gradient(135deg,#10a37f,#0d8a6a)">CX</div>` },
+    cursor: { name: "Cursor", ico: `<div class="ico" style="background:linear-gradient(135deg,#5b6ee1,#3d4fb8)">Cu</div>` },
+    "vscode-copilot": { name: "VS Code Copilot", ico: `<div class="ico" style="background:linear-gradient(135deg,#2ea043,#1a6b2e)">GH</div>` },
+    opencode: { name: "OpenCode", ico: `<div class="ico" style="background:linear-gradient(135deg,#8b5cf6,#6d3fd3)">OC</div>` },
+  };
   const localHtml =
     agents.length === 0
-      ? `<div class="stitle">Local coding agents <span class="live-pill">● LIVE</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No Claude Code / Codex usage found</div>`
-      : `<div class="stitle">Local coding agents <span class="live-pill">● LIVE</span></div>` +
+      ? `<div class="stitle">Coding agents <span class="live-pill">● LIVE</span></div><div style="font-size:11px;color:var(--muted);padding:6px 0">No coding-agent usage found on disk</div>`
+      : `<div class="stitle">Coding agents <span class="live-pill">● LIVE</span></div>` +
         agents
           .map((a) => {
-            const isCC = a.agent === "claude-code";
-            const ico = isCC
-              ? `<div class="ico" style="background:linear-gradient(135deg,#f2c771,#e6b450);color:#0e0d0b">CC</div>`
-              : `<div class="ico" style="background:linear-gradient(135deg,#10a37f,#0d8a6a)">CX</div>`;
-            const name = isCC ? "Claude Code" : "Codex";
+            const meta = AGENT_META[a.agent] ?? { name: a.agent, ico: `<div class="ico" style="background:#8b8778">${a.agent.slice(0, 2).toUpperCase()}</div>` };
             const w = agentWindow(a, range);
-            const sub = a.by_model[0]?.model ? `${a.by_model[0].model} · ${tk(w.tokens)} tok` : `${tk(w.tokens)} tok`;
-            const dollars = money(w.cost).replace(/<[^>]+>/g, "");
-            return `<div class="row">${ico}<div class="rname">${name}<small>${sub}</small></div><div class="rval">${dollars}<small>${kind}</small></div></div>`;
+            // Copilot: detected but no local token counts — say so instead of $0.
+            const dollars =
+              a.total_calls === 0 && a.note
+                ? `<span style="font-size:10px;color:var(--muted)">not metered</span>`
+                : `${money(w.cost).replace(/<[^>]+>/g, "")}<small>${kind}</small>`;
+            const sub = a.total_calls === 0 && a.note ? "installed · tokens not exposed locally" : `${tk(w.tokens)} tok`;
+            return `<div class="row">${meta.ico}<div class="rname">${meta.name}<small>${sub}</small></div><div class="rval">${dollars}</div></div>`;
           })
           .join("") +
         `<div class="projnote">${localAgentsNote(planMode)}</div>`;
@@ -438,7 +319,7 @@ function buildSlides(
     //   today  -> spend as-is
     //   week   -> spend / 7
     //   month  -> spend / 30
-    const dailySpend = spend / (range === "week" ? 7 : range === "month" ? 30 : 1);
+    const dailySpend = spendRaw / (range === "week" ? 7 : range === "month" ? 30 : 1);
     const daily = dailySpend * 0.24;
     const yr = daily * 365;
     savingsHtml = `
@@ -485,12 +366,12 @@ function buildSlides(
       `<div class="imp-row"><span class="imp-dot" style="background:${dot}"></span><span class="imp-txt">${cap(esc(phrase))}</span><span class="imp-n">${n}×</span></div>`;
 
     const errors = rel.errors_to_fix.map(([p, n]) => item("var(--red)", p, n)).join("");
-    // Skill-worthy = whole workflows (a task done without any skill). Show the
-    // count + the top named workflows — these ARE reusable-skill material.
+    // Skill candidates = workflows you keep asking for by hand, in two or more
+    // sessions, with no skill doing them. n = how many times you asked.
     const skillItems = rel.skill_candidates
       .map(
         ([title, n]) =>
-          `<div class="imp-row"><span class="imp-dot" style="background:var(--gold)"></span><span class="imp-txt">${cap(esc(title))}</span>${n > 1 ? `<span class="imp-n">${n}×</span>` : ""}</div>`,
+          `<div class="imp-row"><span class="imp-dot" style="background:var(--gold)"></span><span class="imp-txt">${cap(esc(title))}</span><span class="imp-n">${n}×</span></div>`,
       )
       .join("");
 
@@ -502,7 +383,7 @@ function buildSlides(
           ? `<div class="imp-head">Errors your agent keeps hitting <span class="imp-sub">fix the cause</span></div>${errors}`
           : "") +
         (skillItems
-          ? `<div class="imp-head"${errors ? ' style="margin-top:10px"' : ""}>${rel.skill_worthy_total} workflows to skill-ify <span class="imp-sub">→ done without a skill</span></div>${skillItems}`
+          ? `<div class="imp-head"${errors ? ' style="margin-top:10px"' : ""}>${rel.skill_worthy_total} repeat ${rel.skill_worthy_total === 1 ? "workflow" : "workflows"} to turn into skills <span class="imp-sub">asked by hand</span></div>${skillItems}`
           : "") +
         `<div class="imp-foot">Reliability <b style="color:${g.color}">${rel.score}/100</b> · ${rel.high_friction} high-friction of ${rel.conversations} sessions</div>`,
     };
@@ -512,31 +393,59 @@ function buildSlides(
   // a total tells you what you spent, this tells you what a unit of work costs.
   const stats = taskStats(tasksInRange((local?.agents ?? []).filter((a) => a.available), range));
 
+  // COST PER TASK TYPE — observability slide. Exists ONLY when an observability
+  // tool (LangSmith / Langfuse / …) is connected in Settings; traces are
+  // fetched from the tool, never uploaded.
+  let obsSlides: Slide[] = [];
+  for (const o of observability) {
+    if ("error" in o) {
+      obsSlides.push({
+        name: "Task types",
+        list: true,
+        html: `<div class="stitle">Cost per task type</div><div style="font-size:11px;color:var(--red);padding:6px 0">${esc(o.tool)}: ${esc(o.error)}</div>`,
+      });
+      continue;
+    }
+    const ttMax = Math.max(...o.taskTypes.map((t) => t.cost), 1);
+    obsSlides.push({
+      name: "Task types",
+      list: true,
+      html:
+        `<div class="stitle">Cost per task type <span class="sub">${esc(o.label)} · ${rangeLabel}</span></div>` +
+        (o.taskTypes.length === 0
+          ? `<div style="font-size:11px;color:var(--muted);padding:6px 0">No traces with usage in this window</div>`
+          : o.taskTypes
+              .map((t) => {
+                const val = t.cost < 0.01 ? "&lt;$0.01" : `$${t.cost >= 100 ? Math.round(t.cost) : t.cost.toFixed(2)}`;
+                return provRow(t.name, "#8b5cf6", "◆", (t.cost / ttMax) * 100, val, `${t.runs} runs · ${tk(t.tokens)} tok`);
+              })
+              .join("")) +
+        `<div class="projnote">${usd(o.totalCost)} across ${o.taskTypes.length} task types · computed at API rates</div>`,
+    });
+  }
+
   const base: Slide[] = [
     today,
-    { name: "By provider", list: true, html: providersHtml },
-    { name: "Top models", list: true, html: modelsHtml },
-    { name: "Local agents", list: true, html: localHtml },
-    costPerTaskSlide(stats, rangeLabel, !!trace),
+    { name: "By model", list: true, html: modelsHtml },
+    { name: "Agents", list: true, html: localHtml },
+    costPerTaskSlide(stats, rangeLabel),
   ];
-  if (trace) base.push(traceSlide(trace));
+  obsSlides = obsSlides.slice(0, 2); // one slide per connected tool, capped
+  base.push(...obsSlides);
   if (reliabilitySlide) base.push(reliabilitySlide);
   if (fleetSlide) base.push(fleetSlide);
   base.push({ name: "Savings", html: savingsHtml });
   return base;
 }
 
-export function Carousel({ poll, providers, local, trace, selectedKey, range, onRange, planMode, demo, gatewayUrl, dailyBudget, onOpenConfig, onOpenProviders, onOpenTrace, onHide }: CarouselProps) {
+export function Carousel({ poll, local, observability, range, onRange, planMode, demo, gatewayUrl, onOpenConfig, onHide }: CarouselProps) {
   const [idx, setIdx] = useState(0);
   const [paused, setPaused] = useState(false);
   const slideRef = useRef<HTMLDivElement>(null);
   const timer = useRef<ReturnType<typeof setInterval>>();
 
-  // Hero targets (windowed), animated with a count-up so numbers tick on change.
-  const spendTarget =
-    providers.filter((p) => p.ok && p.spendToday != null).reduce((s, p) => s + (p.spendToday ?? 0), 0) +
-    (poll.fleet?.totals.spend ?? 0) +
-    (local?.agents ?? []).reduce((s, a) => s + agentWindow(a, range).cost, 0);
+  // Hero targets (windowed, local coding agents only), animated with a count-up.
+  const spendTarget = (local?.agents ?? []).reduce((s, a) => s + agentWindow(a, range).cost, 0);
   const tokTarget = (local?.agents ?? []).reduce((s, a) => s + agentWindow(a, range).tokens, 0);
   const spendAnim = useCountUp(spendTarget);
   const tokAnim = useCountUp(tokTarget);
@@ -546,7 +455,7 @@ export function Carousel({ poll, providers, local, trace, selectedKey, range, on
   // Connected users go to their gateway's dashboard; prospects to the marketing site.
   const alphaTarget = connected ? dashboardUrl(gatewayUrl) : MARKETING_URL;
 
-  const slides = buildSlides(poll, providers, local, trace, selectedKey, planMode, gatewayUrl, range, dailyBudget);
+  const slides = buildSlides(poll, local, observability, planMode, gatewayUrl, range);
   const n = slides.length;
   const i = Math.min(idx, n - 1);
   const cur = slides[i];
@@ -563,9 +472,7 @@ export function Carousel({ poll, providers, local, trace, selectedKey, range, on
     el.innerHTML = cur.html;
     const cta = el.querySelector("#tryalpha");
     if (cta) cta.addEventListener("click", () => openUrl(alphaTarget).catch(() => {}));
-    const tr = el.querySelector("#opentrace");
-    if (tr) tr.addEventListener("click", onOpenTrace);
-  }, [i, cur.html, cur.list, alphaTarget, onOpenTrace]);
+  }, [i, cur.html, cur.list, alphaTarget]);
 
   // During count-up, patch ONLY the hero money/tokens text nodes (hero slide),
   // leaving the sparkline and everything else untouched.
@@ -611,7 +518,6 @@ export function Carousel({ poll, providers, local, trace, selectedKey, range, on
         <span className="actions">
           <span onClick={() => setIdx((x) => (x - 1 + n) % n)} onMouseDown={stop}>‹</span>
           <span onClick={() => setIdx((x) => (x + 1) % n)} onMouseDown={stop}>›</span>
-          <span onClick={onOpenProviders} onMouseDown={stop}>⊕</span>
           <span onClick={onOpenConfig} onMouseDown={stop}>⚙</span>
           <span onClick={onHide} onMouseDown={stop}>–</span>
           <span onClick={() => invoke("quit_app")} onMouseDown={stop}>×</span>

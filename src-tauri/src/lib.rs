@@ -1,5 +1,6 @@
 mod keychain;
 mod local_agents;
+mod skill_mining;
 mod trace;
 
 use tauri::{
@@ -121,16 +122,14 @@ pub fn run() {
         // Native file picker for "analyze a trace". The trace is read from disk
         // in-process — nothing is uploaded.
         .plugin(tauri_plugin_dialog::init())
-        // Persists + restores window size and position across launches. Save on
-        // every move/resize (not just on exit) so a killed process still keeps
-        // the latest geometry. SKIP_TASKBAR/VISIBLE are excluded so a hidden HUD
-        // doesn't restore hidden.
+        // Persists + restores window SIZE only. Position is deliberately NOT
+        // persisted — the HUD always opens in the top-right corner of its
+        // monitor (see setup) — so a stale save (the old installed app shares
+        // this identifier and writes the same state file) can never park the
+        // window at the bottom of the screen again.
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::SIZE
-                        | tauri_plugin_window_state::StateFlags::POSITION,
-                )
+                .with_state_flags(tauri_plugin_window_state::StateFlags::SIZE)
                 .build(),
         )
         .plugin(
@@ -174,25 +173,24 @@ pub fn run() {
                 eprintln!("non-activating panel setup failed: {e}");
             }
 
-            // The window-state plugin owns size + position after the first run.
-            // But a restored position can land off-screen (e.g. a monitor that's
-            // no longer connected), leaving the window invisible. Clamp it back
-            // onto the current monitor so it can never get stranded.
-            if let (Ok(pos), Ok(size), Ok(Some(monitor))) = (
-                window.outer_position(),
-                window.outer_size(),
-                window.current_monitor(),
-            ) {
+            // Distance from the screen edge (physical px) when pinned top-right.
+            const MARGIN: i32 = 12;
+            // Where the mouse is right now — the HUD opens on THAT monitor.
+            let cursor = window
+                .cursor_position()
+                .unwrap_or(tauri::PhysicalPosition::new(0.0, 0.0));
+
+            // Always open in the top-right corner of the monitor the cursor is
+            // on (or the primary monitor), regardless of what any old window-
+            // state file says. `current_monitor` here can report the window's
+            // pre-move monitor, so position off the cursor's monitor instead.
+            if let Ok(Some(monitor)) = window.monitor_from_point(cursor.x, cursor.y) {
                 let m = monitor.size();
                 let mp = monitor.position();
-                let max_x = mp.x + m.width as i32 - size.width as i32;
-                let max_y = mp.y + m.height as i32 - size.height as i32;
-                let clamped_x = pos.x.clamp(mp.x, max_x.max(mp.x));
-                let clamped_y = pos.y.clamp(mp.y, max_y.max(mp.y));
-                if clamped_x != pos.x || clamped_y != pos.y {
-                    let _ = window
-                        .set_position(tauri::PhysicalPosition::new(clamped_x, clamped_y));
-                }
+                let size = window.outer_size().unwrap_or_default();
+                let x = mp.x + m.width as i32 - size.width as i32 - MARGIN;
+                let y = mp.y + MARGIN;
+                let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
             }
             show_hud(&window);
 

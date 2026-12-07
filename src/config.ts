@@ -16,6 +16,21 @@ function store(): Promise<Store> {
 /** The shared non-secret store, for other modules that persist small state. */
 export const appStore = store;
 
+/**
+ * A connected observability tool (LangSmith / Langfuse / …) that traces are
+ * read from for the cost-per-task-type slide. Keys live in the OS keychain
+ * under `observability:<id>`; only the non-secret bits are stored here.
+ */
+export interface ObservabilityConfig {
+  /** "langfuse" | "langsmith" */
+  id: string;
+  /** Base URL — Langfuse Cloud or self-host; empty for LangSmith (fixed URL). */
+  baseUrl: string;
+  /** Shown in Settings; the tool's own project name. */
+  label: string;
+  connected: boolean;
+}
+
 export interface Settings {
   baseUrl: string;
   workspaceId: string;
@@ -31,6 +46,8 @@ export interface Settings {
    */
   selectedKeyId: string | null;
   windowSize: "24h" | "7d";
+  /** Connected observability tools; the trace slide only exists if one is set. */
+  observability: ObservabilityConfig[];
 }
 
 const DEFAULTS: Settings = {
@@ -43,6 +60,7 @@ const DEFAULTS: Settings = {
   dailyBudget: 0,
   selectedKeyId: null,
   windowSize: "24h",
+  observability: [],
 };
 
 export async function loadSettings(): Promise<Settings> {
@@ -71,6 +89,20 @@ export async function saveProviderKey(id: string, key: string): Promise<void> {
 
 export async function clearProviderKey(id: string): Promise<void> {
   await invoke("clear_provider_key", { account: providerAccount(id) });
+}
+
+// ---- Observability tool keys (LangSmith / Langfuse), via the same keychain ----
+// Stored under `observability:<id>` so they never sit in the JSON store.
+export async function getObservabilityKey(id: string): Promise<string | null> {
+  return invoke<string | null>("get_provider_key", { account: `observability:${id}` });
+}
+
+export async function saveObservabilityKey(id: string, key: string): Promise<void> {
+  await invoke("save_provider_key", { account: `observability:${id}`, key });
+}
+
+export async function clearObservabilityKey(id: string): Promise<void> {
+  await invoke("clear_provider_key", { account: `observability:${id}` });
 }
 
 export async function getApiKey(): Promise<string | null> {

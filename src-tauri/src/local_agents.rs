@@ -6,6 +6,7 @@
 //! but on a plan/subscription its token_count events carry no counts, so we
 //! surface it only when real data is present.
 
+use crate::skill_mining::{classify_prompt, Prompt, SkillMiner};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -184,6 +185,18 @@ pub struct DayUsage {
     pub cost: f64,
 }
 
+/// Per-(day, model) usage — the grain the model-breakdown slide needs to be a
+/// true drill-down of the hero: the same window (Today/Week/Month) applied to
+/// the same day buckets, split by model. Lifetime `by_model` can't do that —
+/// it can't answer "what did Sonnet cost THIS WEEK".
+#[derive(Serialize, Default, Clone, Debug)]
+pub struct DayModelUsage {
+    pub day: String, // YYYY-MM-DD
+    pub model: String,
+    pub tokens: u64,
+    pub cost: f64,
+}
+
 // Reliability metrics, ported from skillops's retry analysis. A "retry" is a
 // user re-prompt after the agent started (a back-and-forth); a "correction" is
 // a re-prompt containing a fix/broken/doesn't-work cue. A conversation
@@ -201,13 +214,13 @@ pub struct Reliability {
     // errors your agent repeatedly fails → fix the root cause;
     // requests you repeatedly make → turn into a reusable skill.
     pub errors_to_fix: Vec<(String, u64)>,
-    // Skill-worthy WORKFLOWS: substantial sessions (real task title, multi-turn)
-    // that used NO skill — you did it the hard way. count = repeats of that task.
+    // Workflows you keep asking for BY HAND across sessions (see skill_mining):
+    // (label, uncovered asks), top few. skill_worthy_total = all such workflows.
     pub skill_candidates: Vec<(String, u64)>,
     pub skill_worthy_total: u64,
 }
 
-// A session used a skill if it invoked the Skill tool or a slash-command.
+// Did the agent invoke the Skill tool in this message?
 fn uses_skill(v: &serde_json::Value) -> bool {
     let msg = v.get("message").unwrap_or(v);
     match msg.get("content") {
@@ -218,8 +231,32 @@ fn uses_skill(v: &serde_json::Value) -> bool {
                     .map(|n| n.eq_ignore_ascii_case("skill"))
                     .unwrap_or(false)
         }),
-        Some(serde_json::Value::String(s)) => s.contains("<command-name>"),
         _ => false,
+    }
+}
+
+// The raw text of a prompt the USER wrote (tags intact, for skill mining), or
+// None for tool results, sub-agent turns and harness-injected rows.
+fn raw_user_prompt(v: &serde_json::Value) -> Option<String> {
+    let flag = |k: &str| v.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
+    if flag("isMeta") || flag("isSidechain") || flag("isCompactSummary") {
+        return None;
+    }
+    let msg = v.get("message").unwrap_or(v);
+    if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    match msg.get("content")? {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(arr) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
     }
 }
 
@@ -234,42 +271,9 @@ fn ai_title(v: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-// Is a session title a real, skill-worthy TASK (vs. a trivial exchange)?
-fn is_task_title(title: &str) -> bool {
-    let t = title.to_lowercase();
-    // Skip trivial / conversational titles.
-    const TRIVIAL: &[&str] = &[
-        "single word", "confirmation", "response", "greeting", "acknowledg",
-        "question about", "clarif", "chat", "casual", "unknown", "help with a",
-    ];
-    if TRIVIAL.iter().any(|x| t.contains(x)) {
-        return false;
-    }
-    if title.split_whitespace().count() < 2 {
-        return false;
-    }
-    // Prefer titles that start with a build/task verb.
-    const VERBS: &[&str] = &[
-        "create", "build", "set up", "setup", "add", "implement", "write",
-        "configure", "make", "generate", "deploy", "refactor", "migrate", "wire",
-        "integrate", "automate", "design", "fix", "debug",
-    ];
-    VERBS.iter().any(|v| t.starts_with(v))
-}
-
-// Normalize a title for grouping repeats (lowercase, drop trailing detail).
-fn title_key(title: &str) -> String {
-    title
-        .to_lowercase()
-        .split_whitespace()
-        .take(6)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[derive(Serialize, Default)]
 pub struct AgentUsage {
-    pub agent: String, // "claude-code" | "codex"
+    pub agent: String, // "claude-code" | "codex" | "cursor" | "vscode-copilot" | "opencode"
     pub available: bool,
     pub total_tokens: u64,
     pub total_cost: f64,
@@ -278,6 +282,9 @@ pub struct AgentUsage {
     pub today_cost: f64,
     pub by_model: Vec<ModelUsage>,
     pub by_day: Vec<DayUsage>, // sorted ascending, recent tail
+    /// Per-(day, model) grain for the windowed model breakdown (drill-down of
+    /// the hero). Kept to the same 30-day tail as by_day.
+    pub by_day_model: Vec<DayModelUsage>,
     pub reliability: Option<Reliability>,
     // Per-task (= per-session) cost, recent window, ascending by day. The UI
     // windows this by the selected range and derives cost/task, cost/outcome
@@ -377,7 +384,7 @@ struct RelAcc {
     stabilized: u64,
     correction_freq: HashMap<String, u64>,
     error_freq: HashMap<String, u64>,
-    skill_titles: HashMap<String, (String, u64)>,
+    skills: SkillMiner,
 }
 
 fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
@@ -399,9 +406,11 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
 
     let mut models: HashMap<String, ModelUsage> = HashMap::new();
     let mut days: HashMap<String, DayUsage> = HashMap::new();
+    let mut day_models: HashMap<(String, String), DayModelUsage> = HashMap::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tasks: Vec<TaskCost> = Vec::new();
     let mut rel = RelAcc::default();
+    let mut seen_prompts: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // ONE pass per transcript. Each file is a session = a task, so cost and
     // rework are accumulated together in file order: the moment the user
@@ -412,13 +421,15 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
             continue;
         };
 
+        // Sub-agent transcripts are the agent talking to itself, not your asks.
+        let is_subagent = f.components().any(|c| c.as_os_str() == "subagents");
+
         // --- reliability / role state ---
         let mut roles: Vec<char> = Vec::new(); // 'u' | 'a'
         let mut first_assistant: Option<usize> = None;
         let mut convo_corrections: std::collections::HashSet<String> = Default::default();
         let mut convo_errors: std::collections::HashSet<String> = Default::default();
         let mut session_title: Option<String> = None;
-        let mut session_used_skill = false;
         let mut first_user_text: Option<String> = None;
 
         // --- per-task cost state ---
@@ -444,8 +455,23 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
             if let Some(t) = ai_title(&v) {
                 session_title = Some(t); // last title wins (final summary)
             }
-            if uses_skill(&v) {
-                session_used_skill = true;
+            // ---- skill mining: what you ask for by hand, turn by turn ----
+            if !is_subagent {
+                if uses_skill(&v) {
+                    rel.skills.on_skill_use();
+                } else if let Some(raw) = raw_user_prompt(&v).filter(|_| {
+                    // Resumed sessions copy earlier turns into the new file.
+                    match v.get("uuid").and_then(|u| u.as_str()) {
+                        Some(id) => seen_prompts.insert(id.to_string()),
+                        None => true,
+                    }
+                }) {
+                    match classify_prompt(&raw) {
+                        Prompt::Typed(t) => rel.skills.on_prompt(&t),
+                        Prompt::SkillCommand => rel.skills.on_skill_command(),
+                        Prompt::None => {}
+                    }
+                }
             }
             // Real tool failures (from either role's tool_result blocks).
             for e in tool_errors(&v) {
@@ -498,6 +524,15 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
                         });
                         d.tokens += tok;
                         d.cost += cost;
+                        let dm = day_models
+                            .entry((day.clone(), model.to_string()))
+                            .or_insert_with(|| DayModelUsage {
+                                day: day.clone(),
+                                model: model.to_string(),
+                                ..Default::default()
+                            });
+                        dm.tokens += tok;
+                        dm.cost += cost;
                     }
 
                     agent.total_tokens += tok;
@@ -550,6 +585,7 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
             }
         }
 
+        rel.skills.end_session();
         for e in convo_errors {
             *rel.error_freq.entry(e).or_insert(0) += 1;
         }
@@ -568,18 +604,7 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
             *rel.correction_freq.entry(c).or_insert(0) += 1;
         }
 
-        // Skill-worthy = a substantial task (real title, several turns) done WITHOUT
-        // using any skill. That's the "you should make a skill for this" signal.
         let turns = roles.len() as u64;
-        if !session_used_skill && turns >= 4 {
-            if let Some(title) = session_title.clone() {
-                if is_task_title(&title) {
-                    let key = title_key(&title);
-                    let e = rel.skill_titles.entry(key).or_insert((title, 0));
-                    e.1 += 1;
-                }
-            }
-        }
 
         // Record the task. Only priced sessions inside the reporting window —
         // a $0 session (no model calls) is not a task anyone paid for.
@@ -616,6 +641,7 @@ fn parse_claude(today: &str, cutoff: &str) -> AgentUsage {
         by_day = by_day.split_off(by_day.len() - 30);
     }
     agent.by_day = by_day;
+    agent.by_day_model = trim_day_models(day_models.into_values().collect());
 
     agent.reliability = finish_reliability(rel);
     agent.tasks = trim_tasks(tasks);
@@ -857,7 +883,7 @@ fn finish_reliability(acc: RelAcc) -> Option<Reliability> {
         stabilized: stabilized_count,
         correction_freq,
         error_freq,
-        skill_titles,
+        skills,
     } = acc;
 
     let total = retry_depths.len() as u64;
@@ -885,19 +911,14 @@ fn finish_reliability(acc: RelAcc) -> Option<Reliability> {
         .round() as u8;
 
     // errors_to_fix = REAL tool failures (is_error:true) recurring across >=2
-    // sessions. skill_candidates = whole skill-worthy WORKFLOWS (a real task done
-    // without any skill), sorted by repeats then recency of collection.
+    // sessions. skill_candidates = workflows asked by hand in >=2 sessions.
     let mut errors: Vec<(String, u64)> = error_freq
         .into_iter()
         .filter(|(_, c)| *c >= 2)
         .collect();
-    let skill_worthy_total = skill_titles.len() as u64;
-    let mut skills: Vec<(String, u64)> = skill_titles.into_values().collect();
-    // Recurring tasks (count>1) first, then the rest; cap the count for display.
-    skills.sort_by(|a, b| b.1.cmp(&a.1));
-    errors.sort_by(|a, b| b.1.cmp(&a.1));
+    let (skill_candidates, skill_worthy_total) = skills.finish();
+    errors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     errors.truncate(3);
-    skills.truncate(3);
 
     Some(Reliability {
         conversations: total,
@@ -908,10 +929,7 @@ fn finish_reliability(acc: RelAcc) -> Option<Reliability> {
         recurring_failures: recurring,
         score,
         errors_to_fix: errors,
-        skill_candidates: {
-            skills.truncate(3);
-            skills
-        },
+        skill_candidates,
         skill_worthy_total,
     })
 }
@@ -946,6 +964,7 @@ fn parse_codex(today: &str, cutoff: &str) -> AgentUsage {
 
     let mut models: HashMap<String, ModelUsage> = HashMap::new();
     let mut days: HashMap<String, DayUsage> = HashMap::new();
+    let mut day_models: HashMap<(String, String), DayModelUsage> = HashMap::new();
     let mut tasks: Vec<TaskCost> = Vec::new();
 
     // Each session file carries a CUMULATIVE total_token_usage that grows over
@@ -1060,6 +1079,15 @@ fn parse_codex(today: &str, cutoff: &str) -> AgentUsage {
                 });
                 d.tokens += tok;
                 d.cost += cost;
+                let dm = day_models
+                    .entry((day.clone(), model.clone()))
+                    .or_insert_with(|| DayModelUsage {
+                        day: day.clone(),
+                        model: model.clone(),
+                        ..Default::default()
+                    });
+                dm.tokens += tok;
+                dm.cost += cost;
             }
 
             agent.total_tokens += tok;
@@ -1116,11 +1144,356 @@ fn parse_codex(today: &str, cutoff: &str) -> AgentUsage {
         by_day = by_day.split_off(by_day.len() - 30);
     }
     agent.by_day = by_day;
+    agent.by_day_model = trim_day_models(day_models.into_values().collect());
 
     if agent.total_calls == 0 {
         agent.note = Some("No metered usage recorded".into());
     }
     agent
+}
+
+// ---- Cursor / VS Code Copilot / OpenCode ----
+//
+// The three "other" coding agents. Each writes its state in a different shape:
+//
+// - Cursor: all chat state lives in one SQLite DB (globalStorage/state.vscdb,
+//   table cursorDiskKV). Assistant bubbles ("type":2) carry a tokenCount
+//   {inputTokens, outputTokens} per request with a createdAt timestamp and
+//   often a modelInfo.modelName (user bubble, same composer). We read with
+//   rusqlite in read-only mode — never write.
+// - VS Code Copilot (GitHub Copilot Chat): its session store (SQLite
+//   session-store.db with sessions/turns) has NO token counts — Copilot
+//   doesn't persist them locally. We detect the install and report honestly
+//   (available, zero tokens) rather than inventing a number.
+// - OpenCode: stores per-session JSON under
+//   ~/.local/share/opencode/storage/<agent>/session/<id>.json with messages
+//   carrying parts[].tokens {input, output, cacheRead, cacheWrite} and
+//   providerID/modelID. Layout varies by version, so the parser is tolerant:
+//   anything it can't shape-match just contributes nothing.
+
+// Where a Cursor/VS Code-style app keeps user data on this platform.
+// macOS: ~/Library/Application Support/<app>; Linux/XDG: ~/.config or ~/.local/share.
+fn app_support_dir(app: &str) -> Option<PathBuf> {
+    let h = home()?;
+    #[cfg(target_os = "macos")]
+    {
+        let p = h.join("Library/Application Support").join(app);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for base in [".config", ".local/share"] {
+        let p = h.join(base).join(app);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+// Cursor's global chat state DB.
+fn cursor_state_db() -> Option<PathBuf> {
+    app_support_dir("Cursor").map(|p| p.join("User/globalStorage/state.vscdb"))
+}
+
+// Accumulate one (day, model, tokens, cost) observation into every summary
+// map an AgentUsage keeps — models, days, day_models, totals, today.
+fn record_usage(
+    agent: &mut AgentUsage,
+    models: &mut HashMap<String, ModelUsage>,
+    days: &mut HashMap<String, DayUsage>,
+    day_models: &mut HashMap<(String, String), DayModelUsage>,
+    today: &str,
+    day: &str,
+    model: &str,
+    inp: u64,
+    out: u64,
+    cache_write: u64,
+    cache_read: u64,
+) {
+    let tok = inp + out + cache_write + cache_read;
+    if tok == 0 || day.is_empty() {
+        return;
+    }
+    let (pin, pout, pcw, pcr) = pricing(model);
+    let cost = inp as f64 / 1e6 * pin
+        + out as f64 / 1e6 * pout
+        + cache_write as f64 / 1e6 * pcw
+        + cache_read as f64 / 1e6 * pcr;
+
+    let m = models.entry(model.to_string()).or_insert_with(|| ModelUsage {
+        model: model.to_string(),
+        ..Default::default()
+    });
+    m.tokens += tok;
+    m.cost += cost;
+    m.calls += 1;
+
+    let d = days.entry(day.to_string()).or_insert_with(|| DayUsage {
+        day: day.to_string(),
+        ..Default::default()
+    });
+    d.tokens += tok;
+    d.cost += cost;
+
+    let dm = day_models
+        .entry((day.to_string(), model.to_string()))
+        .or_insert_with(|| DayModelUsage {
+            day: day.to_string(),
+            model: model.to_string(),
+            ..Default::default()
+        });
+    dm.tokens += tok;
+    dm.cost += cost;
+
+    agent.total_tokens += tok;
+    agent.total_cost += cost;
+    agent.total_calls += 1;
+    if day == today {
+        agent.today_tokens += tok;
+        agent.today_cost += cost;
+    }
+}
+
+// Fold the accumulated maps into an AgentUsage's by_model/by_day/by_day_model
+// (sorted, recent 30-day tail).
+fn finish_agent(
+    agent: &mut AgentUsage,
+    models: HashMap<String, ModelUsage>,
+    days: HashMap<String, DayUsage>,
+    day_models: HashMap<(String, String), DayModelUsage>,
+) {
+    let mut by_model: Vec<ModelUsage> = models.into_values().collect();
+    by_model.sort_by(|a, b| b.cost.partial_cmp(&a.cost).unwrap_or(std::cmp::Ordering::Equal));
+    agent.by_model = by_model;
+
+    let mut by_day: Vec<DayUsage> = days.into_values().collect();
+    by_day.sort_by(|a, b| a.day.cmp(&b.day));
+    if by_day.len() > 30 {
+        by_day = by_day.split_off(by_day.len() - 30);
+    }
+    agent.by_day = by_day;
+    agent.by_day_model = trim_day_models(day_models.into_values().collect());
+}
+
+fn parse_cursor(today: &str, _cutoff: &str) -> AgentUsage {
+    let mut agent = AgentUsage {
+        agent: "cursor".into(),
+        ..Default::default()
+    };
+    let Some(db) = cursor_state_db().filter(|p| p.exists()) else {
+        return agent;
+    };
+    agent.available = true;
+
+    // Open read-only so we can never corrupt Cursor's live state DB.
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        agent.note = Some("state.vscdb unreadable".into());
+        return agent;
+    };
+
+    // Only proceed when the expected table exists (Cursor could rename it).
+    let have: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cursorDiskKV'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if have.is_none() {
+        agent.note = Some("cursorDiskKV table missing".into());
+        return agent;
+    }
+
+    let mut stmt = match conn.prepare("SELECT value FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'") {
+        Ok(s) => s,
+        Err(_) => {
+            agent.note = Some("could not read bubbles".into());
+            return agent;
+        }
+    };
+    let rows: Vec<String> = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+        Ok(it) => it.filter_map(Result::ok).collect(),
+        Err(_) => return agent,
+    };
+
+    let mut models: HashMap<String, ModelUsage> = HashMap::new();
+    let mut days: HashMap<String, DayUsage> = HashMap::new();
+    let mut day_models: HashMap<(String, String), DayModelUsage> = HashMap::new();
+
+    for value in &rows {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(value) else {
+            continue;
+        };
+        // Only assistant bubbles (type 2) carry the token counts.
+        if v.get("type").and_then(|t| t.as_i64()) != Some(2) {
+            continue;
+        }
+        let tc = v.get("tokenCount");
+        let g = |k: &str| {
+            tc.and_then(|t| t.get(k))
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0)
+        };
+        let day = v
+            .get("createdAt")
+            .and_then(|t| t.as_str())
+            .map(|s| s.chars().take(10).collect::<String>())
+            .unwrap_or_default();
+        // Cursor doesn't stamp the model on the priced bubble; the composer's
+        // model name (composerData) names a display model, not an API-priced
+        // one, so price at the app-wide default rate and label it plainly.
+        record_usage(
+            &mut agent, &mut models, &mut days, &mut day_models, today, &day,
+            "cursor-chat", g("inputTokens"), g("outputTokens"), 0, 0,
+        );
+    }
+
+    finish_agent(&mut agent, models, days, day_models);
+    if agent.total_calls == 0 {
+        agent.note = Some("No chat requests with token counts found".into());
+    }
+    agent
+}
+
+// VS Code Copilot: detected via the Copilot Chat session store, but Copilot
+// does not persist token counts locally — surface the install honestly
+// (available, $0) rather than inventing a number.
+fn parse_copilot(_today: &str, _cutoff: &str) -> AgentUsage {
+    let mut agent = AgentUsage {
+        agent: "vscode-copilot".into(),
+        ..Default::default()
+    };
+    let db = app_support_dir("Code").map(|p| {
+        p.join("User/globalStorage/github.copilot-chat/session-store.db")
+    });
+    if db.filter(|p| p.exists()).is_none() {
+        return agent;
+    }
+    agent.available = true;
+    agent.note = Some("Detected — Copilot doesn't persist token counts locally".into());
+    agent
+}
+
+// OpenCode: per-session JSON under ~/.local/share/opencode/storage/**, each
+// with messages[].parts[].tokens {input, output, cacheRead, cacheWrite} and
+// providerID/modelID on the message. Tolerant of layout drift: anything that
+// doesn't shape-match just contributes nothing.
+fn parse_opencode(today: &str, _cutoff: &str) -> AgentUsage {
+    let mut agent = AgentUsage {
+        agent: "opencode".into(),
+        ..Default::default()
+    };
+    let Some(home) = home() else {
+        return agent;
+    };
+    let mut root = home.join(".local/share/opencode/storage");
+    if !root.exists() {
+        root = home.join(".opencode/storage");
+    }
+    if !root.exists() {
+        return agent;
+    }
+    agent.available = true;
+
+    let mut files = Vec::new();
+    jsonl_files_any(&root, &mut files);
+    if files.len() > 2000 {
+        // Bound the read: keep the most recently modified sessions.
+        let mut stamped: Vec<(std::time::SystemTime, PathBuf)> = files
+            .into_iter()
+            .filter_map(|p| fs::metadata(&p).ok().and_then(|m| m.modified().ok()).map(|t| (t, p)))
+            .collect();
+        stamped.sort();
+        let keep: Vec<PathBuf> = stamped
+            .into_iter()
+            .rev()
+            .take(2000)
+            .map(|(_, p)| p)
+            .collect();
+        files = keep;
+    }
+
+    let mut models: HashMap<String, ModelUsage> = HashMap::new();
+    let mut days: HashMap<String, DayUsage> = HashMap::new();
+    let mut day_models: HashMap<(String, String), DayModelUsage> = HashMap::new();
+
+    for f in &files {
+        let Ok(text) = fs::read_to_string(f) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) else {
+            continue;
+        };
+        let day = v
+            .pointer("/time/created")
+            .and_then(|c| c.as_str())
+            .map(|s| s.chars().take(10).collect::<String>())
+            .unwrap_or_default();
+        for msg in msgs {
+            let model = msg
+                .get("modelID")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or("opencode-model");
+            let Some(parts) = msg.get("parts").and_then(|p| p.as_array()) else {
+                continue;
+            };
+            for part in parts {
+                let Some(t) = part.get("tokens") else { continue };
+                let g = |k: &str| {
+                    t.get(k)
+                        .and_then(|n| n.as_f64())
+                        .unwrap_or(0.0) as u64
+                };
+                record_usage(
+                    &mut agent, &mut models, &mut days, &mut day_models, today, &day, model,
+                    g("input"), g("output"), g("cacheWrite"), g("cacheRead"),
+                );
+            }
+        }
+    }
+
+    finish_agent(&mut agent, models, days, day_models);
+    if agent.total_calls == 0 {
+        agent.note = Some("No sessions with token usage found".into());
+    }
+    agent
+}
+
+// Like jsonl_files but collects *.json files (OpenCode sessions are .json).
+fn jsonl_files_any(root: &PathBuf, out: &mut Vec<PathBuf>) {
+    fn walk(root: &std::path::Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 6 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, depth + 1, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                out.push(p);
+            }
+        }
+    }
+    walk(root, 0, out);
+}
+
+// Keep the 30-day tail of (day, model) rows, ascending.
+fn trim_day_models(mut rows: Vec<DayModelUsage>) -> Vec<DayModelUsage> {
+    rows.sort_by(|a, b| a.day.cmp(&b.day).then_with(|| a.model.cmp(&b.model)));
+    let cutoff = days_ago(30);
+    rows.retain(|r| r.day >= cutoff);
+    rows
 }
 
 #[tauri::command]
@@ -1131,7 +1504,13 @@ pub fn read_local_agents() -> LocalAgents {
     // window the UI offers, and it bounds the IPC payload.
     let cutoff = days_ago(30);
     LocalAgents {
-        agents: vec![parse_claude(&today, &cutoff), parse_codex(&today, &cutoff)],
+        agents: vec![
+            parse_claude(&today, &cutoff),
+            parse_codex(&today, &cutoff),
+            parse_cursor(&today, &cutoff),
+            parse_copilot(&today, &cutoff),
+            parse_opencode(&today, &cutoff),
+        ],
     }
 }
 
@@ -1228,6 +1607,12 @@ mod smoke {
                 assert!(!t.title.is_empty());
                 prev = t.day.clone();
             }
+            if let Some(r) = &a.reliability {
+                println!(
+                    "{}: {} skill candidates, top {:?}",
+                    a.agent, r.skill_worthy_total, r.skill_candidates
+                );
+            }
             println!(
                 "{}: {} tasks, ${:.2} total",
                 a.agent,
@@ -1235,5 +1620,24 @@ mod smoke {
                 a.total_cost
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod new_parsers {
+    use super::*;
+
+    // Real-data smoke for the new parsers. Ignored by default (machine-specific).
+    #[test]
+    #[ignore]
+    fn cursor_and_friends_parse() {
+        let la = read_local_agents();
+        for a in &la.agents {
+            println!("{}: available={} calls={} cost=${:.4} day_models={}",
+                a.agent, a.available, a.total_calls, a.total_cost, a.by_day_model.len());
+        }
+        let cursor = la.agents.iter().find(|a| a.agent == "cursor").unwrap();
+        assert!(cursor.available, "cursor should be available on this machine");
+        assert!(cursor.total_tokens > 0, "cursor tokens should be > 0 here");
     }
 }

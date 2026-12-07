@@ -16,6 +16,13 @@ export interface DayUsage {
   tokens: number;
   cost: number;
 }
+/** Per-(day, model) grain — what the model drill-down slide windows on. */
+export interface DayModelUsage {
+  day: string;
+  model: string;
+  tokens: number;
+  cost: number;
+}
 export interface Reliability {
   conversations: number;
   avg_retry_depth: number;
@@ -25,7 +32,7 @@ export interface Reliability {
   recurring_failures: number;
   score: number; // 0..100
   errors_to_fix: [string, number][];
-  skill_candidates: [string, number][]; // [session title, repeat count]
+  skill_candidates: [string, number][]; // [workflow asked by hand in 2+ sessions, times asked]
   skill_worthy_total: number;
 }
 
@@ -54,7 +61,7 @@ export interface TaskCost {
 }
 
 export interface AgentUsage {
-  agent: string; // "claude-code" | "codex"
+  agent: string; // "claude-code" | "codex" | "cursor" | "vscode-copilot" | "opencode"
   available: boolean;
   total_tokens: number;
   total_cost: number;
@@ -63,6 +70,7 @@ export interface AgentUsage {
   today_cost: number;
   by_model: ModelUsage[];
   by_day: DayUsage[];
+  by_day_model: DayModelUsage[];
   reliability: Reliability | null;
   tasks: TaskCost[];
   note: string | null;
@@ -137,6 +145,33 @@ export function agentWindow(agent: AgentUsage, range: TimeRange): { cost: number
     cost: tail.reduce((s, d) => s + d.cost, 0),
     tokens: tail.reduce((s, d) => s + d.tokens, 0),
   };
+}
+
+/**
+ * Model split for the drill-down slide, over the SAME window as the hero.
+ * Uses the per-(day, model) grain so the rows always sum to slide 1's total —
+ * the lifetime by_model can't answer "what did each model cost this week".
+ */
+export function modelsInRange(
+  agents: AgentUsage[],
+  range: TimeRange,
+): Array<{ model: string; cost: number; tokens: number; agent: string }> {
+  const today = todayLocalISO();
+  const from = rangeStart(range, today);
+  const merged = new Map<string, { model: string; cost: number; tokens: number; agent: string }>();
+  for (const a of agents) {
+    for (const r of a.by_day_model ?? []) {
+      if (r.day < from || r.day > today || r.cost <= 0) continue;
+      const cur = merged.get(r.model);
+      if (cur) {
+        cur.cost += r.cost;
+        cur.tokens += r.tokens;
+      } else {
+        merged.set(r.model, { model: r.model, cost: r.cost, tokens: r.tokens, agent: a.agent });
+      }
+    }
+  }
+  return [...merged.values()].sort((x, y) => y.cost - x.cost);
 }
 
 // ---- Cost per task ----
